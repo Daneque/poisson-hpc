@@ -2,8 +2,10 @@
 #include "geometry.hpp"
 #include "grid.hpp"
 #include "operator.hpp"
+#include "pcg.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <iomanip>
@@ -22,7 +24,6 @@ namespace {
 int parse_grid_size(const char* text) {
     const std::string argument(text);
     std::size_t consumed = 0;
-
     const int value = std::stoi(argument, &consumed);
 
     if (consumed != argument.size() || value < 2) {
@@ -34,7 +35,7 @@ int parse_grid_size(const char* text) {
     return value;
 }
 
-} // namespace
+}
 
 int main(int argc, char* argv[]) {
     if (argc != 1 && argc != 3) {
@@ -50,21 +51,18 @@ int main(int argc, char* argv[]) {
             ? parse_grid_size(argv[2]) : 20;
 
 #ifdef _OPENMP
-        int threads = 0;
-
-        #pragma omp parallel
-        {
-            #pragma omp single
-            threads = omp_get_num_threads();
-        }
-
-        std::cout << "OpenMP mode: "
-                  << threads << " threads\n";
+        std::cout
+            << "Build: OpenMP enabled (PCG is still serial)\n"
+            << "OpenMP maximum threads: "
+            << omp_get_max_threads() << '\n';
 #else
-        std::cout << "Serial mode: 1 thread\n";
+        std::cout << "Build: serial\n";
 #endif
 
-        // Create geometry, grid and discrete system.
+        using Clock = std::chrono::steady_clock;
+
+        const auto assembly_start = Clock::now();
+
         const poisson::Variant7Geometry geometry;
 
         const poisson::Rectangle bounds{
@@ -74,11 +72,51 @@ int main(int argc, char* argv[]) {
         const poisson::Grid grid(m, n, bounds, geometry);
         const poisson::PoissonSystem system(grid);
 
-        // Analyze grid and operator coefficients.
+        const auto assembly_end = Clock::now();
+
+        poisson::PCGOptions options;
+        options.relative_tolerance = 1e-9;
+        options.max_iterations = 10000;
+
+        const auto solve_start = Clock::now();
+
+        const poisson::PCGResult result =
+            poisson::solve_pcg_serial(system, options);
+
+        const auto solve_end = Clock::now();
+
+        std::vector<double> v(
+            system.vector_size(), 0.0
+        );
+
+        double min_v =
+            std::numeric_limits<double>::infinity();
+
+        double max_v =
+            -std::numeric_limits<double>::infinity();
+
+        std::size_t domain_nodes = 0;
+
+        for (int j = 0; j <= n; ++j) {
+            const double y = grid.y(j);
+
+            for (int i = 0; i <= m; ++i) {
+                const double x = grid.x(i);
+                const auto k = grid.index(i, j);
+
+                v[k] = result.solution[k] + std::sin(x + y);
+
+                if (geometry.contains(x, y)) {
+                    ++domain_nodes;
+                    min_v = std::min(min_v, v[k]);
+                    max_v = std::max(max_v, v[k]);
+                }
+            }
+        }
+
         const double cell_area = grid.hx() * grid.hy();
 
-        double total_area = 0.0;
-        double rhs_squared = 0.0;
+        double estimated_area = 0.0;
 
         double min_diagonal =
             std::numeric_limits<double>::infinity();
@@ -92,26 +130,23 @@ int main(int argc, char* argv[]) {
         for (int j = 1; j < n; ++j) {
             for (int i = 1; i < m; ++i) {
                 const auto k = grid.index(i, j);
+                const double theta = grid.fractions()[k];
 
-                const double fraction =
-                    grid.fractions()[k];
-
-                total_area += fraction * cell_area;
-
-                rhs_squared +=
-                    system.rhs()[k] * system.rhs()[k];
+                estimated_area += theta * cell_area;
 
                 min_diagonal = std::min(
-                    min_diagonal, system.diagonal()[k]
+                    min_diagonal,
+                    system.diagonal()[k]
                 );
 
                 max_diagonal = std::max(
-                    max_diagonal, system.diagonal()[k]
+                    max_diagonal,
+                    system.diagonal()[k]
                 );
 
-                if (fraction <= 1e-12) {
+                if (theta <= 1e-12) {
                     ++outside;
-                } else if (fraction >= 1.0 - 1e-12) {
+                } else if (theta >= 1.0 - 1e-12) {
                     ++inside;
                 } else {
                     ++boundary;
@@ -119,60 +154,107 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Demonstrate one matrix-free operator application.
-        // This is NOT a solution of the PDE yet.
-        std::vector<double> probe(
-            system.vector_size(), 0.0
-        );
 
-        std::vector<double> applied(
-            system.vector_size(), 0.0
-        );
+        const double assembly_seconds =
+            std::chrono::duration<double>(
+                assembly_end - assembly_start
+            ).count();
 
-        for (int j = 1; j < n; ++j) {
-            for (int i = 1; i < m; ++i) {
-                probe[grid.index(i, j)] =
-                    std::sin(0.5 * grid.x(i)) *
-                    std::cos(0.3 * grid.y(j));
-            }
-        }
+        const double solve_seconds =
+            std::chrono::duration<double>(
+                solve_end - solve_start
+            ).count();
 
-        system.apply_serial(probe, applied);
 
-        double applied_squared = 0.0;
-
-        for (int j = 1; j < n; ++j) {
-            for (int i = 1; i < m; ++i) {
-                const double value =
-                    applied[grid.index(i, j)];
-
-                applied_squared += value * value;
-            }
-        }
-
-        // Print diagnostics.
         std::cout
             << std::fixed << std::setprecision(12)
-            << "Grid: " << m << " x " << n << " intervals\n"
-            << "Inner nodes: "
+
+            << "Grid: " << m << " x " << n
+            << " intervals\n"
+
+            << "Interior unknowns: "
             << static_cast<std::size_t>(m - 1) * (n - 1)
             << '\n'
+
             << "hx = " << grid.hx()
             << ", hy = " << grid.hy() << '\n'
-            << "Node-centered control cells: inside="
-            << inside
+
+            << "Cell fractions: inside=" << inside
             << ", boundary=" << boundary
             << ", outside=" << outside << '\n'
-            << "Area (estimated): " << total_area << '\n'
+
+            << "Area (estimated): "
+            << estimated_area << '\n'
+
             << "Area (exact):     7.000000000000\n"
-            << "epsilon = h^2:     " << system.epsilon() << '\n'
-            << "Diagonal range:    [" << min_diagonal
-            << ", " << max_diagonal << "]\n"
-            << "||B||_E:           "
-            << std::sqrt(cell_area * rhs_squared) << '\n'
-            << "||A*probe||_E:     "
-            << std::sqrt(cell_area * applied_squared) << '\n'
-            << "Status: operator ready; PCG is not implemented yet\n";
+
+            << "epsilon = h^2: "
+            << system.epsilon() << '\n'
+
+            << "Diagonal range: ["
+            << min_diagonal << ", "
+            << max_diagonal << "]\n"
+
+            << "PCG tolerance: "
+            << options.relative_tolerance << '\n'
+
+            << "PCG iterations: "
+            << result.iterations << '\n'
+
+            << "Initial residual ||B||_2: "
+            << result.initial_residual_norm << '\n'
+
+            << "Final true residual ||B-As||_2: "
+            << result.final_residual_norm << '\n'
+
+            << "True relative residual: "
+            << std::scientific
+            << result.relative_residual
+            << std::fixed << '\n'
+
+            << "Converged: "
+            << (result.converged ? "yes" : "no")
+            << '\n'
+
+            << "Assembly time (s): "
+            << assembly_seconds << '\n'
+
+            << "PCG solve time (s): "
+            << solve_seconds << '\n';
+
+        if (domain_nodes > 0) {
+            std::cout
+                << "v min in D (grid nodes): "
+                << min_v << '\n'
+
+                << "v max in D (grid nodes): "
+                << max_v << '\n';
+        }
+
+        const int i0 = static_cast<int>(
+            std::lround(
+                (0.0 - bounds.x_min) / grid.hx()
+            )
+        );
+
+        const int j0 = static_cast<int>(
+            std::lround(
+                (0.0 - bounds.y_min) / grid.hy()
+            )
+        );
+
+        std::cout
+            << "v near origin at ("
+            << grid.x(i0) << ", "
+            << grid.y(j0) << "): "
+            << v[grid.index(i0, j0)] << '\n';
+
+        if (!result.converged) {
+            std::cerr
+                << "Warning: PCG did not reach "
+                << "the requested tolerance\n";
+            return 3;
+        }
 
         return 0;
 
