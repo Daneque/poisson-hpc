@@ -3,33 +3,44 @@ cmake_minimum_required(VERSION 3.16)
 
 project(poisson_hpc LANGUAGES CXX)
 
+# C++ standard
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# OpenMP support
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
+# Shared numerical library
 add_library(poisson_core STATIC
     src/geometry.cpp
     src/grid.cpp
+    src/operator.cpp
 )
 
 target_include_directories(poisson_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-add_executable(poisson_serial src/main.cpp)
+# Serial executable
+add_executable(poisson_serial
+    src/main.cpp
+)
 
 target_link_libraries(poisson_serial
     PRIVATE poisson_core
 )
 
-add_executable(poisson_omp src/main.cpp)
+# OpenMP executable
+add_executable(poisson_omp
+    src/main.cpp
+)
 
 target_link_libraries(poisson_omp
     PRIVATE poisson_core OpenMP::OpenMP_CXX
 )
 
+# Automated testing
 include(CTest)
 
 if(BUILD_TESTING)
@@ -40,8 +51,27 @@ if(BUILD_TESTING)
     target_link_libraries(poisson_tests
         PRIVATE poisson_core
     )
+
+    add_test(
+        NAME geometry_grid
+        COMMAND poisson_tests
+    )
+
+    add_executable(poisson_operator_tests
+        tests/test_operator.cpp
+    )
+
+    target_link_libraries(poisson_operator_tests
+        PRIVATE poisson_core
+    )
+
+    add_test(
+        NAME matrix_free_operator
+        COMMAND poisson_operator_tests
+    )
 endif()
 
+# Compiler warnings
 foreach(target poisson_core poisson_serial poisson_omp)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE
@@ -53,11 +83,13 @@ foreach(target poisson_core poisson_serial poisson_omp)
 endforeach()
 
 if(BUILD_TESTING)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(poisson_tests PRIVATE
-            -Wall -Wextra -Wpedantic
-        )
-    endif()
-
-    add_test(NAME geometry_grid COMMAND poisson_tests)
+    foreach(target poisson_tests poisson_operator_tests)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${target} PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+            )
+        endif()
+    endforeach()
 endif()
