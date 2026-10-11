@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -23,28 +24,87 @@
 
 namespace {
 
-int parse_grid_size(const char* text) {
-    const std::string argument(text);
-    std::size_t consumed = 0;
-    const int value = std::stoi(argument, &consumed);
+struct CLIOptions {
+    int m = 20;
+    int n = 20;
+    bool save_solution = false;
+    std::string solution_path;
+};
 
-    if (consumed != argument.size() || value < 2) {
+int parse_grid_size(const std::string& text) {
+    std::size_t consumed = 0;
+    const int value = std::stoi(text, &consumed);
+    if (consumed != text.size() || value < 2) {
         throw std::invalid_argument("Grid size must be an integer >= 2");
     }
     return value;
 }
 
+CLIOptions parse_cli(int argc, char* argv[]) {
+    CLIOptions options;
+    std::vector<std::string> positional;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (arg == "--save-solution") {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument("--save-solution requires a file path");
+            }
+            options.save_solution = true;
+            options.solution_path = argv[++i];
+            if (options.solution_path.empty()) {
+                throw std::invalid_argument("--save-solution path cannot be empty");
+            }
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: " << argv[0] << " [M N] [--save-solution FILE]\\n";
+            std::exit(0);
+        } else {
+            positional.push_back(arg);
+        }
+    }
+
+    if (!positional.empty() && positional.size() != 2) {
+        throw std::invalid_argument("Usage: [M N] [--save-solution FILE]");
+    }
+    if (positional.size() == 2) {
+        options.m = parse_grid_size(positional[0]);
+        options.n = parse_grid_size(positional[1]);
+    }
+    return options;
+}
+
+void write_solution_csv(const std::string& path,
+                        const poisson::Grid& grid,
+                        const poisson::Variant7Geometry& geometry,
+                        const std::vector<double>& s,
+                        const std::vector<double>& v) {
+    std::ofstream out(path);
+    if (!out) {
+        throw std::runtime_error("Failed to open solution output file: " + path);
+    }
+
+    out << std::setprecision(17);
+    out << "i,j,x,y,in_domain,theta,s,v\n";
+    for (int j = 0; j <= grid.n(); ++j) {
+        const double y = grid.y(j);
+        for (int i = 0; i <= grid.m(); ++i) {
+            const double x = grid.x(i);
+            const auto k = grid.index(i, j);
+            out << i << ',' << j << ',' << x << ',' << y << ','
+                << (geometry.contains(x, y) ? 1 : 0) << ','
+                << grid.fractions()[k] << ','
+                << s[k] << ',' << v[k] << '\n';
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc != 1 && argc != 3) {
-        std::cerr << "Usage: " << argv[0] << " [M N]\n";
-        return 2;
-    }
-
     try {
-        const int m = (argc == 3) ? parse_grid_size(argv[1]) : 20;
-        const int n = (argc == 3) ? parse_grid_size(argv[2]) : 20;
+        const CLIOptions cli = parse_cli(argc, argv);
+        const int m = cli.m;
+        const int n = cli.n;
 
 #ifdef _OPENMP
         std::cout << "Build: OpenMP PCG (persistent parallel region)\n"
@@ -68,16 +128,13 @@ int main(int argc, char* argv[]) {
         options.max_iterations = 10000;
 
         const auto solve_start = Clock::now();
-        #ifdef _OPENMP
-        const poisson::PCGResult result =
-            poisson::solve_pcg_omp(system, options);
+#ifdef _OPENMP
+        const poisson::PCGResult result = poisson::solve_pcg_omp(system, options);
 #else
-        const poisson::PCGResult result =
-            poisson::solve_pcg_serial(system, options);
+        const poisson::PCGResult result = poisson::solve_pcg_serial(system, options);
 #endif
         const auto solve_end = Clock::now();
 
-        // Restore v = s + v0, where v0(x,y) = sin(x+y).
         std::vector<double> v(system.vector_size(), 0.0);
         double min_v = std::numeric_limits<double>::infinity();
         double max_v = -std::numeric_limits<double>::infinity();
@@ -89,7 +146,6 @@ int main(int argc, char* argv[]) {
                 const double x = grid.x(i);
                 const auto k = grid.index(i, j);
                 v[k] = result.solution[k] + std::sin(x + y);
-
                 if (geometry.contains(x, y)) {
                     ++domain_nodes;
                     min_v = std::min(min_v, v[k]);
@@ -98,7 +154,10 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Diagnostics for the geometry and discrete system.
+        if (cli.save_solution) {
+            write_solution_csv(cli.solution_path, grid, geometry, result.solution, v);
+        }
+
         const double cell_area = grid.hx() * grid.hy();
         double estimated_area = 0.0;
         double min_diagonal = std::numeric_limits<double>::infinity();
@@ -112,7 +171,6 @@ int main(int argc, char* argv[]) {
                 estimated_area += theta * cell_area;
                 min_diagonal = std::min(min_diagonal, system.diagonal()[k]);
                 max_diagonal = std::max(max_diagonal, system.diagonal()[k]);
-
                 if (theta <= 1e-12) ++outside;
                 else if (theta >= 1.0 - 1e-12) ++inside;
                 else ++boundary;
@@ -158,11 +216,13 @@ int main(int argc, char* argv[]) {
                       << "v max in D (grid nodes): " << max_v << '\n';
         }
 
-        // A convenient sample point close to (0, 0).
         const int i0 = static_cast<int>(std::lround((0.0 - bounds.x_min) / grid.hx()));
         const int j0 = static_cast<int>(std::lround((0.0 - bounds.y_min) / grid.hy()));
         std::cout << "v near origin at (" << grid.x(i0) << ", "
                   << grid.y(j0) << "): " << v[grid.index(i0, j0)] << '\n';
+        if (cli.save_solution) {
+            std::cout << "Solution output file: " << cli.solution_path << '\n';
+        }
 
         if (!result.converged) {
             std::cerr << "Warning: PCG did not reach the requested tolerance\n";
