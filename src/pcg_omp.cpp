@@ -1,6 +1,7 @@
 #include "pcg_omp.hpp"
 #include "operator_omp.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
@@ -43,8 +44,8 @@ double validate_rhs_and_norm(const PoissonSystem& system,
 PCGResult solve_pcg_omp(const PoissonSystem& system,
                         const std::vector<double>& rhs,
                         const PCGOptions& options) {
-    if (!(options.relative_tolerance > 0.0) ||
-        !std::isfinite(options.relative_tolerance) ||
+    if (!(options.update_tolerance > 0.0) ||
+        !std::isfinite(options.update_tolerance) ||
         options.max_iterations == 0) {
         throw std::invalid_argument("OpenMP PCG: invalid options");
     }
@@ -53,6 +54,11 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
     PCGResult result;
     result.solution.assign(system.vector_size(), 0.0);
     result.initial_residual_norm = initial_norm;
+    const std::size_t unknowns =
+        static_cast<std::size_t>(system.m() - 1) * (system.n() - 1);
+    result.iteration_limit = std::min(options.max_iterations, unknowns);
+    const double cell_area =
+        1.0 / std::sqrt(system.inv_hx2() * system.inv_hy2());
 
     if (initial_norm == 0.0) {
         result.converged = true;
@@ -72,13 +78,12 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
     double rho = 0.0;
     double next_rho = 0.0;
     double curvature = 0.0;
-    double residual_squared = 0.0;
+    double update_squared = 0.0;
     double true_squared = 0.0;
     double alpha = 0.0;
     double beta = 0.0;
 
     bool stop = false;
-    bool candidate = false;
     bool need_final_residual = false;
     int breakdown = 0;
 
@@ -86,8 +91,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
     // Worksharing constructs have implicit barriers unless stated otherwise.
     #pragma omp parallel default(none) \
         shared(system, rhs, options, result, r, z, p, q, inv_diag, stride, \
-               initial_norm, rho, next_rho, curvature, residual_squared, \
-               true_squared, alpha, beta, stop, candidate, \
+               initial_norm, cell_area, rho, next_rho, curvature, update_squared, \
+               true_squared, alpha, beta, stop, \
                need_final_residual, breakdown)
     {
         // Initialization: z = M^-1*r, p=z, rho=r^T*z (one fused pass).
@@ -128,72 +133,38 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                         stop = true;
                     }
                 }
-                residual_squared = 0.0;
+                update_squared = 0.0;
             }
             if (stop) break;
 
-            // Fuse x/r updates with recursive residual norm.
-            #pragma omp for schedule(static) reduction(+:residual_squared)
+            // Fuse x/r updates with the weighted step norm.
+            #pragma omp for schedule(static) reduction(+:update_squared)
             for (int j = 1; j < system.n(); ++j) {
                 const std::size_t row = static_cast<std::size_t>(j) * stride;
                 for (int i = 1; i < system.m(); ++i) {
                     const std::size_t k = row + static_cast<std::size_t>(i);
-                    result.solution[k] += alpha * p[k];
+                    const double step = alpha * p[k];
+                    result.solution[k] += step;
                     r[k] -= alpha * q[k];
-                    residual_squared += r[k] * r[k];
+                    update_squared += step * step;
                 }
             }
             #pragma omp single
             {
                 ++result.iterations;
-                if (!std::isfinite(residual_squared)) {
+                if (!std::isfinite(update_squared)) {
                     breakdown = 4;
                     stop = true;
                 } else {
-                    candidate = std::sqrt(residual_squared) / initial_norm
-                                <= options.relative_tolerance;
-                    if (!candidate && result.iterations >= options.max_iterations) {
-                        stop = true;
-                    }
+                    result.final_update_norm_e =
+                        std::sqrt(cell_area * update_squared);
+                    result.converged =
+                        result.final_update_norm_e < options.update_tolerance;
+                    stop = result.converged ||
+                           result.iterations >= result.iteration_limit;
                 }
             }
             if (stop) break;
-
-            if (candidate) {
-                #pragma omp single
-                { true_squared = 0.0; }
-
-                // Verify against TRUE b-A*x; rebuild r if the recursive
-                // residual has drifted.
-                apply_operator_omp_for(system, result.solution, q);
-                #pragma omp for schedule(static) reduction(+:true_squared)
-                for (int j = 1; j < system.n(); ++j) {
-                    const std::size_t row = static_cast<std::size_t>(j) * stride;
-                    for (int i = 1; i < system.m(); ++i) {
-                        const std::size_t k = row + static_cast<std::size_t>(i);
-                        r[k] = rhs[k] - q[k];
-                        true_squared += r[k] * r[k];
-                    }
-                }
-                #pragma omp single
-                {
-                    if (!std::isfinite(true_squared)) {
-                        breakdown = 5;
-                        stop = true;
-                    } else {
-                        result.final_residual_norm = std::sqrt(true_squared);
-                        result.relative_residual =
-                            result.final_residual_norm / initial_norm;
-                        if (result.relative_residual <= options.relative_tolerance) {
-                            result.converged = true;
-                            stop = true;
-                        } else if (result.iterations >= options.max_iterations) {
-                            stop = true;
-                        }
-                    }
-                }
-                if (stop) break;
-            }
 
             #pragma omp single
             { next_rho = 0.0; }
@@ -213,9 +184,7 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                     breakdown = 6;
                     stop = true;
                 } else {
-                    // A true-residual correction triggers a CG restart;
-                    // otherwise preserve conjugacy via beta.
-                    beta = candidate ? 0.0 : (next_rho / rho);
+                    beta = next_rho / rho;
                     if (!(beta >= 0.0) || !std::isfinite(beta)) {
                         breakdown = 7;
                         stop = true;
@@ -236,12 +205,11 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
         }
 
-        // Compute true residual once on the stopping path, without
-        // opening another parallel region. On a successfully verified exit
-        // the latest true norm is already stored in result.
+        // Measure the TRUE residual exactly once AFTER the solve.
+        // It is diagnostic only and never influences the iteration path.
         #pragma omp single
         {
-            need_final_residual = (breakdown == 0 && !result.converged);
+            need_final_residual = (breakdown == 0);
             true_squared = 0.0;
         }
         if (need_final_residual) {
@@ -263,8 +231,6 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                     result.final_residual_norm = std::sqrt(true_squared);
                     result.relative_residual =
                         result.final_residual_norm / initial_norm;
-                    result.converged =
-                        result.relative_residual <= options.relative_tolerance;
                 }
             }
         }

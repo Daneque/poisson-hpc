@@ -64,7 +64,7 @@ int main(int argc, char* argv[]) {
         const auto assembly_end = Clock::now();
 
         poisson::PCGOptions options;
-        options.relative_tolerance = 1e-9;
+        options.update_tolerance = 1e-13;
         options.max_iterations = 10000;
 
         const auto solve_start = Clock::now();
@@ -137,7 +137,10 @@ int main(int argc, char* argv[]) {
                   << "epsilon = h^2: " << system.epsilon() << '\n'
                   << "Diagonal range: [" << min_diagonal << ", "
                   << max_diagonal << "]\n"
-                  << "PCG tolerance: " << options.relative_tolerance << '\n'
+                  << "PCG tolerance: " << std::scientific << options.update_tolerance << '\n'
+                  << "PCG stopping rule: update_norm_E" << '\n'
+                  << "PCG iteration limit: " << result.iteration_limit << '\n'
+                  << "PCG update norm E: " << result.final_update_norm_e << '\n'
                   << "PCG iterations: " << result.iterations << '\n'
                   << "Initial residual ||B||_2: "
                   << result.initial_residual_norm << '\n'

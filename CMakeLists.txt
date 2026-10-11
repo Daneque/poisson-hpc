@@ -48,6 +48,14 @@ if(BUILD_TESTING)
     add_executable(poisson_omp_tests tests/test_omp.cpp)
     target_link_libraries(poisson_omp_tests PRIVATE poisson_omp_core)
     add_test(NAME openmp_solver COMMAND poisson_omp_tests)
+
+    # Guards the actual executable dispatch, not only the library kernels.
+    add_test(NAME openmp_cli
+        COMMAND "${CMAKE_COMMAND}"
+                "-DPOISSON_EXE=$<TARGET_FILE:poisson_omp>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_openmp_cli.cmake")
+    set_tests_properties(openmp_cli PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=FALSE")
 endif()
 
 foreach(target poisson_core poisson_omp_core poisson_serial poisson_omp)

@@ -1,6 +1,6 @@
-
 #include "pcg.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -8,6 +8,7 @@
 namespace poisson {
 namespace {
 
+// All algebraic operations deliberately ignore the boundary storage slots.
 double dot_interior(const PoissonSystem& system,
                     const std::vector<double>& a,
                     const std::vector<double>& b) {
@@ -45,6 +46,7 @@ double apply_jacobi(const PoissonSystem& system,
     return rho;
 }
 
+// Compute the TRUE (not recursively updated) residual and store it in r.
 double recompute_residual(const PoissonSystem& system,
                           const std::vector<double>& rhs,
                           const std::vector<double>& x,
@@ -88,13 +90,13 @@ void validate_rhs(const PoissonSystem& system,
     }
 }
 
-}
+} // namespace
 
 PCGResult solve_pcg_serial(const PoissonSystem& system,
                            const std::vector<double>& rhs,
                            const PCGOptions& options) {
-    if (!(options.relative_tolerance > 0.0) ||
-        !std::isfinite(options.relative_tolerance) ||
+    if (!(options.update_tolerance > 0.0) ||
+        !std::isfinite(options.update_tolerance) ||
         options.max_iterations == 0) {
         throw std::invalid_argument("PCG: invalid tolerance or iteration limit");
     }
@@ -102,6 +104,11 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
 
     PCGResult result;
     result.solution.assign(system.vector_size(), 0.0);
+    const std::size_t unknowns =
+        static_cast<std::size_t>(system.m() - 1) * (system.n() - 1);
+    result.iteration_limit = std::min(options.max_iterations, unknowns);
+    const double cell_area = 1.0 /
+        std::sqrt(system.inv_hx2() * system.inv_hy2());
 
     // Initial guess x = 0: r = rhs - A*x = rhs.
     std::vector<double> r(rhs);
@@ -126,7 +133,7 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
     p = z;
     const std::size_t stride = system.stride();
 
-    for (std::size_t iter = 0; iter < options.max_iterations; ++iter) {
+    for (std::size_t iter = 0; iter < result.iteration_limit; ++iter) {
         system.apply_serial(p, q);
         const double curvature = dot_interior(system, p, q);
         if (!(curvature > 0.0) || !std::isfinite(curvature)) {
@@ -137,37 +144,27 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
             throw std::runtime_error("PCG breakdown: invalid step length");
         }
 
-        double residual_squared_norm = 0.0;
+        // Update x and recursive residual r in one traversal.
+        double update_squared_norm = 0.0;
         for (int j = 1; j < system.n(); ++j) {
             const std::size_t row = static_cast<std::size_t>(j) * stride;
             for (int i = 1; i < system.m(); ++i) {
                 const std::size_t k = row + static_cast<std::size_t>(i);
-                result.solution[k] += alpha * p[k];
+                const double step = alpha * p[k];
+                result.solution[k] += step;
                 r[k] -= alpha * q[k];
-                residual_squared_norm += r[k] * r[k];
+                update_squared_norm += step * step;
             }
         }
-        if (!std::isfinite(residual_squared_norm)) {
-            throw std::runtime_error("PCG breakdown: non-finite recursive residual");
+        if (!std::isfinite(update_squared_norm)) {
+            throw std::runtime_error("PCG breakdown: non-finite update norm");
         }
         result.iterations = iter + 1;
+        result.final_update_norm_e = std::sqrt(cell_area * update_squared_norm);
 
-        if (std::sqrt(residual_squared_norm) / initial_norm <= options.relative_tolerance) {
-            // Verify convergence against the true residual b - A*x.
-            const double true_norm = recompute_residual(
-                system, rhs, result.solution, q, r);
-            result.final_residual_norm = true_norm;
-            result.relative_residual = true_norm / initial_norm;
-            if (result.relative_residual <= options.relative_tolerance) {
-                result.converged = true;
-                return result;
-            }
-
-            // Recursive residual drifted: restart with the true residual.
-            // This preserves the validity of the next PCG search direction.
-            rho = apply_jacobi(system, r, z);
-            p = z;
-            continue;
+        if (result.final_update_norm_e < options.update_tolerance) {
+            result.converged = true;
+            break;
         }
 
         const double rho_next = apply_jacobi(system, r, z);
@@ -185,11 +182,11 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
         rho = rho_next;
     }
 
-    // Iteration limit reached: report TRUE residual, not the recurrence estimate.
+    // Diagnostic ONLY: measure the true residual on the exit path.
+    // This value does not affect convergence or subsequent CG iterations.
     result.final_residual_norm = recompute_residual(
         system, rhs, result.solution, q, r);
     result.relative_residual = result.final_residual_norm / initial_norm;
-    result.converged = result.relative_residual <= options.relative_tolerance;
     return result;
 }
 
@@ -198,4 +195,4 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
     return solve_pcg_serial(system, system.rhs(), options);
 }
 
-}
+} // namespace poisson
