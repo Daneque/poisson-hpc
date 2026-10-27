@@ -37,6 +37,8 @@ public:
     // Input and output must be different vectors of vector_size() elements.
     void apply_serial(const std::vector<double>& input,
                       std::vector<double>& output) const;
+    double apply_serial_and_dot(const std::vector<double>& input,
+                                std::vector<double>& output) const;
 
 private:
     int m_, n_;

@@ -140,4 +140,36 @@ void PoissonSystem::apply_serial(
     }
 }
 
+
+double PoissonSystem::apply_serial_and_dot(
+    const std::vector<double>& input,
+    std::vector<double>& output
+) const {
+    if (input.size() != vector_size_ || output.size() != vector_size_) {
+        throw std::invalid_argument("apply_serial_and_dot: incorrect vector size");
+    }
+    if (&input == &output) {
+        throw std::invalid_argument("apply_serial_and_dot: in-place application is not supported");
+    }
+
+    std::fill(output.begin(), output.begin() + stride_, 0.0);
+    std::fill(output.end() - stride_, output.end(), 0.0);
+
+    double curvature = 0.0;
+    for (int j = 1; j < n_; ++j) {
+        const std::size_t row = static_cast<std::size_t>(j) * stride_;
+        output[row] = 0.0;
+        output[row + static_cast<std::size_t>(m_)] = 0.0;
+        for (int i = 1; i < m_; ++i) {
+            const std::size_t k = row + static_cast<std::size_t>(i);
+            const double value = diagonal_[k] * input[k]
+                - inv_hx2_ * (input[k - 1] + input[k + 1])
+                - inv_hy2_ * (input[k - stride_] + input[k + stride_]);
+            output[k] = value;
+            curvature += input[k] * value;
+        }
+    }
+    return curvature;
+}
+
 }

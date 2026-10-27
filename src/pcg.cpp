@@ -134,8 +134,7 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
     const std::size_t stride = system.stride();
 
     for (std::size_t iter = 0; iter < result.iteration_limit; ++iter) {
-        system.apply_serial(p, q);
-        const double curvature = dot_interior(system, p, q);
+        const double curvature = system.apply_serial_and_dot(p, q);
         if (!(curvature > 0.0) || !std::isfinite(curvature)) {
             throw std::runtime_error("PCG breakdown: non-positive curvature");
         }
