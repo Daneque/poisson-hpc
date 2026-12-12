@@ -208,6 +208,7 @@ int main(int argc, char* argv[]) {
                   << std::scientific << result.relative_residual
                   << std::fixed << '\n'
                   << "Converged: " << (result.converged ? "yes" : "no") << '\n'
+                  << "PCG stop reason: " << poisson::stop_reason_name(result.stop_reason) << '\n'
                   << "Assembly time (s): " << assembly_seconds << '\n'
                   << "PCG solve time (s): " << solve_seconds << '\n';
 

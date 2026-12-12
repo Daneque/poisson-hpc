@@ -40,7 +40,7 @@ double apply_jacobi(const PoissonSystem& system,
             rho += r[k] * z[k];
         }
     }
-    if (!(rho > 0.0) || !std::isfinite(rho)) {
+    if (rho < 0.0 || !std::isfinite(rho)) {
         throw std::runtime_error("PCG breakdown: invalid preconditioned residual");
     }
     return rho;
@@ -124,12 +124,20 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
     result.initial_residual_norm = initial_norm;
 
     if (initial_norm == 0.0) {
-        // Zero rhs and zero initial guess give an exact solution.
+        // A squared norm may underflow even for a nonzero RHS.
+        if (std::any_of(rhs.begin(), rhs.end(), [](double v) { return v != 0.0; })) {
+            throw std::runtime_error("PCG breakdown: initial residual norm underflow");
+        }
         result.converged = true;
+        result.stop_reason = StopReason::ExactSolution;
         return result;
     }
 
     double rho = apply_jacobi(system, r, z);
+    if (rho == 0.0) {
+        throw std::runtime_error("PCG breakdown: zero initial rho with nonzero RHS");
+    }
+    bool verify_exact = false;
     p = z;
     const std::size_t stride = system.stride();
 
@@ -163,10 +171,18 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
 
         if (result.final_update_norm_e < options.update_tolerance) {
             result.converged = true;
+            result.stop_reason = StopReason::UpdateTolerance;
             break;
         }
 
         const double rho_next = apply_jacobi(system, r, z);
+        if (rho_next == 0.0) {
+            // Do not divide by zero on the next step. Confirm at exit,
+            // even if this was the last permitted iteration.
+            verify_exact = true;
+            break;
+        }
+        if (result.iterations >= result.iteration_limit) break;
         const double beta = rho_next / rho;
         if (!std::isfinite(beta) || beta < 0.0) {
             throw std::runtime_error("PCG breakdown: invalid beta");
@@ -181,11 +197,18 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
         rho = rho_next;
     }
 
-    // Diagnostic ONLY: measure the true residual on the exit path.
-    // This value does not affect convergence or subsequent CG iterations.
+    // Reuse the usual exit diagnostic to confirm a candidate exact solution.
+    // A nonzero residual whose squared norm underflows is not exact.
     result.final_residual_norm = recompute_residual(
         system, rhs, result.solution, q, r);
     result.relative_residual = result.final_residual_norm / initial_norm;
+    if (verify_exact) {
+        if (std::any_of(r.begin(), r.end(), [](double v) { return v != 0.0; })) {
+            throw std::runtime_error("PCG breakdown: zero rho with nonzero true residual");
+        }
+        result.converged = true;
+        result.stop_reason = StopReason::ExactSolution;
+    }
     return result;
 }
 

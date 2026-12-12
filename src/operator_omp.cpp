@@ -1,5 +1,6 @@
 #include "operator_omp.hpp"
 
+#include <algorithm>
 #include <cstddef>
 
 namespace poisson {
@@ -26,8 +27,14 @@ void apply_operator_omp_for(const PoissonSystem& system,
     const double cy = system.inv_hy2();
 
     #pragma omp for schedule(static)
-    for (int j = 1; j < system.n(); ++j) {
+    for (int j = 0; j <= system.n(); ++j) {
         const std::size_t row = static_cast<std::size_t>(j) * stride;
+        if (j == 0 || j == system.n()) {
+            std::fill_n(out + row, stride, 0.0);
+            continue;
+        }
+        out[row] = 0.0;
+        out[row + static_cast<std::size_t>(system.m())] = 0.0;
         for (int i = 1; i < system.m(); ++i) {
             const std::size_t k = row + static_cast<std::size_t>(i);
             out[k] = stencil_value(in, diagonal, k, stride, cx, cy);
@@ -47,8 +54,14 @@ void apply_operator_and_dot_omp_for(const PoissonSystem& system,
     const double cy = system.inv_hy2();
 
     #pragma omp for schedule(static) reduction(+:curvature)
-    for (int j = 1; j < system.n(); ++j) {
+    for (int j = 0; j <= system.n(); ++j) {
         const std::size_t row = static_cast<std::size_t>(j) * stride;
+        if (j == 0 || j == system.n()) {
+            std::fill_n(out + row, stride, 0.0);
+            continue;
+        }
+        out[row] = 0.0;
+        out[row + static_cast<std::size_t>(system.m())] = 0.0;
         for (int i = 1; i < system.m(); ++i) {
             const std::size_t k = row + static_cast<std::size_t>(i);
             const double value = stencil_value(in, diagonal, k, stride, cx, cy);

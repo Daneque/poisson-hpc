@@ -70,3 +70,133 @@ if(BUILD_TESTING)
         endif()
     endforeach()
 endif()
+
+option(POISSON_ENABLE_MPI "Build MPI decomposition and halo tests" ON)
+option(POISSON_MPI_EXTENDED_TESTS "Enable MPI tests with 8, 16, 32 processes" OFF)
+
+if(POISSON_ENABLE_MPI)
+    find_package(MPI QUIET COMPONENTS CXX)
+    if(MPI_CXX_FOUND)
+        add_library(poisson_mpi_domain STATIC src/mpi_domain.cpp)
+        target_include_directories(poisson_mpi_domain PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_link_libraries(poisson_mpi_domain PUBLIC MPI::MPI_CXX)
+
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(poisson_mpi_domain PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        add_library(poisson_mpi_operator STATIC src/operator_mpi.cpp)
+        target_include_directories(poisson_mpi_operator PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_link_libraries(poisson_mpi_operator PUBLIC
+            poisson_mpi_domain poisson_core)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(poisson_mpi_operator PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        add_library(poisson_mpi_pcg STATIC src/pcg_mpi.cpp)
+        target_include_directories(poisson_mpi_pcg PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_link_libraries(poisson_mpi_pcg PUBLIC poisson_mpi_operator)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(poisson_mpi_pcg PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        add_library(poisson_mpi_solution STATIC src/mpi_solution.cpp)
+        target_include_directories(poisson_mpi_solution PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_link_libraries(poisson_mpi_solution PUBLIC poisson_mpi_domain)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(poisson_mpi_solution PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        add_executable(poisson_mpi src/main_mpi.cpp)
+        target_link_libraries(poisson_mpi PRIVATE poisson_mpi_pcg poisson_mpi_solution)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(poisson_mpi PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        if(BUILD_TESTING AND MPIEXEC_EXECUTABLE)
+            add_executable(poisson_mpi_domain_tests tests/test_mpi_domain.cpp)
+            target_link_libraries(poisson_mpi_domain_tests PRIVATE poisson_mpi_domain)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(poisson_mpi_domain_tests PRIVATE -Wall -Wextra -Wpedantic)
+            endif()
+
+            add_executable(poisson_mpi_operator_tests tests/test_mpi_operator.cpp)
+            target_link_libraries(poisson_mpi_operator_tests PRIVATE poisson_mpi_operator)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(poisson_mpi_operator_tests PRIVATE -Wall -Wextra -Wpedantic)
+            endif()
+
+            add_executable(poisson_mpi_pcg_tests tests/test_mpi_pcg.cpp)
+            target_link_libraries(poisson_mpi_pcg_tests PRIVATE poisson_mpi_pcg)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(poisson_mpi_pcg_tests PRIVATE -Wall -Wextra -Wpedantic)
+            endif()
+
+            add_executable(poisson_mpi_solution_tests tests/test_mpi_solution.cpp)
+            target_link_libraries(poisson_mpi_solution_tests PRIVATE
+                poisson_mpi_solution poisson_mpi_pcg)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(poisson_mpi_solution_tests PRIVATE -Wall -Wextra -Wpedantic)
+            endif()
+
+            set(_poisson_mpi_test_counts 1 2 4)
+            if(POISSON_MPI_EXTENDED_TESTS)
+                list(APPEND _poisson_mpi_test_counts 8 16 32)
+            endif()
+            foreach(p IN LISTS _poisson_mpi_test_counts)
+                add_test(NAME mpi_domain_${p}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${p}"
+                            ${MPIEXEC_PREFLAGS}
+                            "$<TARGET_FILE:poisson_mpi_domain_tests>"
+                            ${MPIEXEC_POSTFLAGS})
+                set_tests_properties(mpi_domain_${p} PROPERTIES PROCESSORS ${p} TIMEOUT 120)
+
+                add_test(NAME mpi_operator_${p}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${p}"
+                            ${MPIEXEC_PREFLAGS}
+                            "$<TARGET_FILE:poisson_mpi_operator_tests>"
+                            ${MPIEXEC_POSTFLAGS})
+                set_tests_properties(mpi_operator_${p} PROPERTIES PROCESSORS ${p} TIMEOUT 120)
+
+                add_test(NAME mpi_pcg_${p}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${p}"
+                            ${MPIEXEC_PREFLAGS}
+                            "$<TARGET_FILE:poisson_mpi_pcg_tests>"
+                            ${MPIEXEC_POSTFLAGS})
+                set_tests_properties(mpi_pcg_${p} PROPERTIES PROCESSORS ${p} TIMEOUT 120)
+
+                add_test(NAME mpi_solution_${p}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${p}"
+                            ${MPIEXEC_PREFLAGS}
+                            "$<TARGET_FILE:poisson_mpi_solution_tests>"
+                            ${MPIEXEC_POSTFLAGS})
+                set_tests_properties(mpi_solution_${p} PROPERTIES PROCESSORS ${p} TIMEOUT 120)
+
+                add_test(NAME mpi_cli_${p}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${p}"
+                            ${MPIEXEC_PREFLAGS}
+                            "$<TARGET_FILE:poisson_mpi>" 20 20
+                            ${MPIEXEC_POSTFLAGS})
+                set_tests_properties(mpi_cli_${p} PROPERTIES
+                    PROCESSORS ${p} TIMEOUT 120
+                    PASS_REGULAR_EXPRESSION "Converged: yes")
+            endforeach()
+
+            add_test(NAME mpi_cli_export_2
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DMPIEXEC=${MPIEXEC_EXECUTABLE}"
+                    "-DMPIEXEC_NUMPROC_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+                    "-DMPI_PROCS=2"
+                    "-DPOISSON_EXE=$<TARGET_FILE:poisson_mpi>"
+                    "-DSOLUTION_FILE=${CMAKE_CURRENT_BINARY_DIR}/mpi_cli_export_test.csv"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_cli.cmake")
+            set_tests_properties(mpi_cli_export_2 PROPERTIES PROCESSORS 2 TIMEOUT 120)
+        endif()
+    else()
+        message(STATUS "MPI C++ not found: MPI domain component is skipped")
+    endif()
+endif()

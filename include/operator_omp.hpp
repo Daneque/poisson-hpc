@@ -8,9 +8,9 @@ namespace poisson {
 
 // COLLECTIVE worksharing functions: every thread in an existing OpenMP
 // parallel region must call them in the same order.
-// Both vectors have system.vector_size() entries, distinct storage, and
-// identically zero boundary slots. The output boundary remains untouched.
-// Validation and buffer initialization are performed once by the caller.
+// Both vectors have system.vector_size() entries and distinct storage.
+// Input boundary slots must be zero; output boundary slots are set to zero,
+// regardless of their previous values. Validation is performed by the caller.
 void apply_operator_omp_for(const PoissonSystem& system,
                             const std::vector<double>& input,
                             std::vector<double>& output);

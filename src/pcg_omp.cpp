@@ -61,11 +61,15 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
         1.0 / std::sqrt(system.inv_hx2() * system.inv_hy2());
 
     if (initial_norm == 0.0) {
+        if (std::any_of(rhs.begin(), rhs.end(), [](double v) { return v != 0.0; })) {
+            throw std::runtime_error("OpenMP PCG breakdown: initial residual norm underflow");
+        }
         result.converged = true;
+        result.stop_reason = StopReason::ExactSolution;
         return result;
     }
 
-    // All boundary positions are initialized to zero and never modified.
+    // Boundary positions are initialized to zero and remain zero.
     // Input and output buffers remain separate for every stencil evaluation.
     std::vector<double> r(rhs);
     std::vector<double> z(system.vector_size(), 0.0);
@@ -85,6 +89,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
 
     bool stop = false;
     bool need_final_residual = false;
+    bool verify_exact = false;
+    int true_nonzero = 0;
     int breakdown = 0;
 
     // Only ONE OpenMP team for the entire iterative solve.
@@ -93,7 +99,7 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
         shared(system, rhs, options, result, r, z, p, q, inv_diag, stride, \
                initial_norm, cell_area, rho, next_rho, curvature, update_squared, \
                true_squared, alpha, beta, stop, \
-               need_final_residual, breakdown)
+               need_final_residual, verify_exact, true_nonzero, breakdown)
     {
         // Initialization: z = M^-1*r, p=z, rho=r^T*z (one fused pass).
         #pragma omp for schedule(static) reduction(+:rho)
@@ -160,8 +166,11 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                         std::sqrt(cell_area * update_squared);
                     result.converged =
                         result.final_update_norm_e < options.update_tolerance;
-                    stop = result.converged ||
-                           result.iterations >= result.iteration_limit;
+                    if (result.converged) {
+                        result.stop_reason = StopReason::UpdateTolerance;
+                        stop = true;
+                    }
+                    // Do not stop on the cap until the new rho is checked.
                 }
             }
             if (stop) break;
@@ -180,8 +189,13 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
             #pragma omp single
             {
-                if (!(next_rho > 0.0) || !std::isfinite(next_rho)) {
+                if (next_rho < 0.0 || !std::isfinite(next_rho)) {
                     breakdown = 6;
+                    stop = true;
+                } else if (next_rho == 0.0) {
+                    verify_exact = true;
+                    stop = true;
+                } else if (result.iterations >= result.iteration_limit) {
                     stop = true;
                 } else {
                     beta = next_rho / rho;
@@ -205,8 +219,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
         }
 
-        // Measure the TRUE residual exactly once AFTER the solve.
-        // It is diagnostic only and never influences the iteration path.
+        // Reuse the usual exit diagnostic to verify a zero-rho candidate.
+        // All threads take the same branch; no exceptions inside the team.
         #pragma omp single
         {
             need_final_residual = (breakdown == 0);
@@ -214,13 +228,14 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
         }
         if (need_final_residual) {
             apply_operator_omp_for(system, result.solution, q);
-            #pragma omp for schedule(static) reduction(+:true_squared)
+            #pragma omp for schedule(static) reduction(+:true_squared) reduction(|:true_nonzero)
             for (int j = 1; j < system.n(); ++j) {
                 const std::size_t row = static_cast<std::size_t>(j) * stride;
                 for (int i = 1; i < system.m(); ++i) {
                     const std::size_t k = row + static_cast<std::size_t>(i);
                     const double delta = rhs[k] - q[k];
                     true_squared += delta * delta;
+                    true_nonzero |= (delta != 0.0);
                 }
             }
             #pragma omp single
@@ -231,12 +246,23 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                     result.final_residual_norm = std::sqrt(true_squared);
                     result.relative_residual =
                         result.final_residual_norm / initial_norm;
+                    if (verify_exact) {
+                        if (true_nonzero) {
+                            breakdown = 9;
+                        } else {
+                            result.converged = true;
+                            result.stop_reason = StopReason::ExactSolution;
+                        }
+                    }
                 }
             }
         }
     } // single persistent parallel region
 
     // Throwing inside an OpenMP structured block would be unsafe.
+    if (breakdown == 9) {
+        throw std::runtime_error("OpenMP PCG breakdown: zero rho with nonzero true residual");
+    }
     if (breakdown != 0) {
         throw std::runtime_error("OpenMP PCG breakdown at stage " +
                                  std::to_string(breakdown));
