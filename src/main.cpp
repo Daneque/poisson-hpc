@@ -2,6 +2,10 @@
 #include "grid.hpp"
 #include "operator.hpp"
 #include "pcg.hpp"
+#ifndef _OPENMP
+#include "functional_diagnostics.hpp"
+#include <memory>
+#endif
 #ifdef _OPENMP
 #include "pcg_omp.hpp"
 #endif
@@ -29,6 +33,11 @@ struct CLIOptions {
     int n = 20;
     bool save_solution = false;
     std::string solution_path;
+    double tolerance = 1e-13;
+    std::string functional_trace;
+    std::string functional_mode = "full";
+    bool functional_mode_set = false;
+    bool functional_control = true;
 };
 
 int parse_grid_size(const std::string& text) {
@@ -46,7 +55,9 @@ CLIOptions parse_cli(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
-        if (arg == "--save-solution") {
+        if (arg == "--no-functional-control") {
+            options.functional_control = false;
+        } else if (arg == "--save-solution") {
             if (i + 1 >= argc) {
                 throw std::invalid_argument("--save-solution requires a file path");
             }
@@ -55,8 +66,32 @@ CLIOptions parse_cli(int argc, char* argv[]) {
             if (options.solution_path.empty()) {
                 throw std::invalid_argument("--save-solution path cannot be empty");
             }
+        } else if (arg == "--tol" || arg == "--functional-trace" || arg == "--functional-mode") {
+#ifdef _OPENMP
+            throw std::invalid_argument("Functional experiments are serial-only");
+#else
+            if (i + 1 >= argc) throw std::invalid_argument(arg + " requires a value");
+            const std::string value(argv[++i]);
+            if (arg == "--tol") {
+                std::size_t consumed = 0;
+                options.tolerance = std::stod(value, &consumed);
+                if (consumed != value.size() || !(options.tolerance > 0) || !std::isfinite(options.tolerance))
+                    throw std::invalid_argument("--tol must be positive and finite");
+            } else if (arg == "--functional-trace") {
+                if (value.empty()) throw std::invalid_argument("Empty functional trace path");
+                options.functional_trace = value;
+            } else {
+                options.functional_mode = value;
+                options.functional_mode_set = true;
+                (void)poisson::parse_functional_mode(value);
+            }
+#endif
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: " << argv[0] << " [M N] [--save-solution FILE]\\n";
+            std::cout << "Usage: " << argv[0] << " [M N] [--save-solution FILE] [--no-functional-control]"
+#ifndef _OPENMP
+                      << " [--tol DELTA] [--functional-trace FILE] [--functional-mode full|recursive|direct]"
+#endif
+                      << '\n';
             std::exit(0);
         } else {
             positional.push_back(arg);
@@ -70,6 +105,10 @@ CLIOptions parse_cli(int argc, char* argv[]) {
         options.m = parse_grid_size(positional[0]);
         options.n = parse_grid_size(positional[1]);
     }
+    if (options.functional_mode_set && options.functional_trace.empty())
+        throw std::invalid_argument("--functional-mode requires --functional-trace");
+    if (!options.functional_trace.empty() && options.functional_trace == options.solution_path)
+        throw std::invalid_argument("Functional trace and solution paths must differ");
     return options;
 }
 
@@ -124,16 +163,38 @@ int main(int argc, char* argv[]) {
         const auto assembly_end = Clock::now();
 
         poisson::PCGOptions options;
-        options.update_tolerance = 1e-13;
+        options.update_tolerance = cli.tolerance;
         options.max_iterations = 10000;
+        options.functional_control = cli.functional_control;
 
+#ifndef _OPENMP
+        std::unique_ptr<poisson::FunctionalDiagnostics> diagnostics;
+        poisson::PCGObserver observer;
+        if (!cli.functional_trace.empty()) {
+            diagnostics = std::make_unique<poisson::FunctionalDiagnostics>(
+                system, poisson::parse_functional_mode(cli.functional_mode));
+            observer = [&](std::size_t k, const auto& s, const auto& r, double update) {
+                diagnostics->observe(k, s, r, update);
+            };
+        }
+#endif
         const auto solve_start = Clock::now();
 #ifdef _OPENMP
         const poisson::PCGResult result = poisson::solve_pcg_omp(system, options);
 #else
-        const poisson::PCGResult result = poisson::solve_pcg_serial(system, options);
+        const poisson::PCGResult result = [&]() {
+            try {
+                return poisson::solve_pcg_serial(system, options, observer);
+            } catch (...) {
+                if (diagnostics) diagnostics->write_csv(cli.functional_trace);
+                throw;
+            }
+        }();
 #endif
         const auto solve_end = Clock::now();
+#ifndef _OPENMP
+        if (diagnostics) diagnostics->write_csv(cli.functional_trace);
+#endif
 
         std::vector<double> v(system.vector_size(), 0.0);
         double min_v = std::numeric_limits<double>::infinity();
@@ -209,6 +270,11 @@ int main(int argc, char* argv[]) {
                   << std::fixed << '\n'
                   << "Converged: " << (result.converged ? "yes" : "no") << '\n'
                   << "PCG stop reason: " << poisson::stop_reason_name(result.stop_reason) << '\n'
+                  << "PCG functional control: " << (options.functional_control ? "on" : "off") << '\n'
+                  << "PCG accepted iterations: " << result.accepted_iterations << '\n'
+                  << "PCG functional checks: " << result.functional_checks << '\n'
+                  << "PCG functional rejections: " << result.functional_rejections << '\n'
+                  << "PCG functional restarts: " << result.functional_restarts << '\n'
                   << "Assembly time (s): " << assembly_seconds << '\n'
                   << "PCG solve time (s): " << solve_seconds << '\n';
 

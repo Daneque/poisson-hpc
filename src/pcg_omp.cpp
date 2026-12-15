@@ -1,5 +1,6 @@
 #include "pcg_omp.hpp"
 #include "operator_omp.hpp"
+#include "pcg_functional.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +47,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                         const PCGOptions& options) {
     if (!(options.update_tolerance > 0.0) ||
         !std::isfinite(options.update_tolerance) ||
-        options.max_iterations == 0) {
+        options.max_iterations == 0 ||
+        (options.test_reverse_step_at && !options.functional_control)) {
         throw std::invalid_argument("OpenMP PCG: invalid options");
     }
 
@@ -87,6 +89,12 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
     double alpha = 0.0;
     double beta = 0.0;
 
+    const bool control = options.functional_control;
+    const double growth_tolerance = detail::functional_relative_tolerance(unknowns);
+    std::vector<double> candidate(control ? system.vector_size() : 0, 0.0);
+    detail::FunctionalValue<double> previous{};
+    double functional = 0.0, functional_scale = 0.0;
+    bool rejected = false;
     bool stop = false;
     bool need_final_residual = false;
     bool verify_exact = false;
@@ -99,7 +107,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
         shared(system, rhs, options, result, r, z, p, q, inv_diag, stride, \
                initial_norm, cell_area, rho, next_rho, curvature, update_squared, \
                true_squared, alpha, beta, stop, \
-               need_final_residual, verify_exact, true_nonzero, breakdown)
+               need_final_residual, verify_exact, true_nonzero, breakdown, control, candidate, \
+               previous, functional, functional_scale, rejected, growth_tolerance)
     {
         // Initialization: z = M^-1*r, p=z, rho=r^T*z (one fused pass).
         #pragma omp for schedule(static) reduction(+:rho)
@@ -139,20 +148,30 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                         stop = true;
                     }
                 }
+                if (options.test_reverse_step_at == result.iterations + 1) alpha = -alpha;
                 update_squared = 0.0;
+                next_rho = 0.0;
+                functional = functional_scale = 0.0;
+                rejected = false;
             }
             if (stop) break;
 
-            // Fuse x/r updates with the weighted step norm.
-            #pragma omp for schedule(static) reduction(+:update_squared)
+            // Candidate buffer is swapped only after every thread completes the update.
+            // Fuse the monitor and Jacobi with the existing update traversal.
+            auto& trial = control ? candidate : result.solution;
+            #pragma omp for schedule(static) reduction(+:update_squared,next_rho,functional,functional_scale)
             for (int j = 1; j < system.n(); ++j) {
                 const std::size_t row = static_cast<std::size_t>(j) * stride;
                 for (int i = 1; i < system.m(); ++i) {
                     const std::size_t k = row + static_cast<std::size_t>(i);
                     const double step = alpha * p[k];
-                    result.solution[k] += step;
+                    trial[k] = result.solution[k] + step;
                     r[k] -= alpha * q[k];
                     update_squared += step * step;
+                    z[k] = inv_diag[k] * r[k];
+                    next_rho += r[k] * z[k];
+                    if (control) detail::accumulate_recursive(rhs[k], r[k], trial[k],
+                        functional, functional_scale);
                 }
             }
             #pragma omp single
@@ -161,53 +180,85 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                 if (!std::isfinite(update_squared)) {
                     breakdown = 4;
                     stop = true;
-                } else {
-                    result.final_update_norm_e =
-                        std::sqrt(cell_area * update_squared);
-                    result.converged =
-                        result.final_update_norm_e < options.update_tolerance;
-                    if (result.converged) {
+                } else if (control) {
+                    const detail::FunctionalValue<double> current{functional, functional_scale};
+                    if (!detail::valid_functional(current)) {
+                        breakdown = 10;
+                        stop = true;
+                    } else if (detail::significant_growth(previous, current, growth_tolerance)) {
+                        ++result.functional_checks;
+                        rejected = true;
+                        ++result.functional_rejections;
+                        if (result.iterations >= result.iteration_limit) stop = true;
+                        rho = functional = functional_scale = 0.0;
+                    }
+                    if (!stop && !rejected) {
+                        result.solution.swap(candidate);
+                        previous = current;
+                    }
+                }
+                if (!stop && !rejected) {
+                    ++result.accepted_iterations;
+                    result.final_update_norm_e = std::sqrt(cell_area * update_squared);
+                    if (result.final_update_norm_e < options.update_tolerance) {
+                        result.converged = true;
                         result.stop_reason = StopReason::UpdateTolerance;
                         stop = true;
                     }
-                    // Do not stop on the cap until the new rho is checked.
                 }
-            }
-            if (stop) break;
-
-            #pragma omp single
-            { next_rho = 0.0; }
-            // z=M^-1*r and rho_next=r^T*z in one pass.
-            #pragma omp for schedule(static) reduction(+:next_rho)
-            for (int j = 1; j < system.n(); ++j) {
-                const std::size_t row = static_cast<std::size_t>(j) * stride;
-                for (int i = 1; i < system.m(); ++i) {
-                    const std::size_t k = row + static_cast<std::size_t>(i);
-                    z[k] = inv_diag[k] * r[k];
-                    next_rho += r[k] * z[k];
-                }
-            }
-            #pragma omp single
-            {
-                if (next_rho < 0.0 || !std::isfinite(next_rho)) {
-                    breakdown = 6;
-                    stop = true;
-                } else if (next_rho == 0.0) {
-                    verify_exact = true;
-                    stop = true;
-                } else if (result.iterations >= result.iteration_limit) {
-                    stop = true;
-                } else {
-                    beta = next_rho / rho;
-                    if (!(beta >= 0.0) || !std::isfinite(beta)) {
-                        breakdown = 7;
+                if (!stop && !rejected) {
+                    if (next_rho < 0.0 || !std::isfinite(next_rho)) {
+                        breakdown = 6;
+                        stop = true;
+                    } else if (next_rho == 0.0) {
+                        verify_exact = true;
+                        stop = true;
+                    } else if (result.iterations >= result.iteration_limit) {
                         stop = true;
                     } else {
-                        rho = next_rho;
+                        beta = next_rho / rho;
+                        if (!(beta >= 0.0) || !std::isfinite(beta)) {
+                            breakdown = 7;
+                            stop = true;
+                        } else {
+                            rho = next_rho;
+                        }
                     }
                 }
             }
             if (stop) break;
+            if (rejected) {
+                // Roll back by retaining the accepted buffer. Reset the residual,
+                // Jacobi direction and monitor baseline in one parallel pass.
+                apply_operator_omp_for(system, result.solution, q);
+                #pragma omp for schedule(static) reduction(+:rho,functional,functional_scale)
+                for (int j = 1; j < system.n(); ++j) {
+                    const auto row = static_cast<std::size_t>(j)*stride;
+                    for (int i = 1; i < system.m(); ++i) {
+                        const auto k = row + static_cast<std::size_t>(i);
+                        r[k] = rhs[k] - q[k];
+                        z[k] = inv_diag[k] * r[k];
+                        p[k] = z[k];
+                        rho += r[k] * z[k];
+                        detail::accumulate_recursive(rhs[k], r[k], result.solution[k],
+                            functional, functional_scale);
+                    }
+                }
+                #pragma omp single
+                {
+                    previous = {functional, functional_scale};
+                    if (rho < 0.0 || !std::isfinite(rho) || !detail::valid_functional(previous)) {
+                        breakdown = 10;
+                        stop = true;
+                    } else if (rho == 0.0) {
+                        verify_exact = true;
+                        stop = true;
+                    } else {
+                        ++result.functional_restarts;
+                    }
+                }
+                continue;
+            }
 
             #pragma omp for schedule(static)
             for (int j = 1; j < system.n(); ++j) {

@@ -25,7 +25,7 @@ add_library(poisson_omp_core STATIC
 target_link_libraries(poisson_omp_core PUBLIC
     poisson_core OpenMP::OpenMP_CXX)
 
-add_executable(poisson_serial src/main.cpp)
+add_executable(poisson_serial src/main.cpp src/functional_diagnostics.cpp)
 target_link_libraries(poisson_serial PRIVATE poisson_core)
 
 add_executable(poisson_omp src/main.cpp)
@@ -48,6 +48,12 @@ if(BUILD_TESTING)
     add_executable(poisson_omp_tests tests/test_omp.cpp)
     target_link_libraries(poisson_omp_tests PRIVATE poisson_omp_core)
     add_test(NAME openmp_solver COMMAND poisson_omp_tests)
+
+    add_test(NAME functional_diagnostics_cli
+        COMMAND "${CMAKE_COMMAND}"
+                "-DPOISSON_EXE=$<TARGET_FILE:poisson_serial>"
+                "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/functional_cli_test"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_functional_cli.cmake")
 
     # Guards the actual executable dispatch, not only the library kernels.
     add_test(NAME openmp_cli
@@ -117,6 +123,17 @@ if(POISSON_ENABLE_MPI)
             target_compile_options(poisson_mpi PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
+        add_library(poisson_hybrid_core STATIC src/operator_hybrid.cpp src/pcg_hybrid.cpp)
+        target_link_libraries(poisson_hybrid_core PUBLIC poisson_mpi_operator OpenMP::OpenMP_CXX)
+        add_executable(poisson_hybrid src/main_mpi.cpp)
+        target_compile_definitions(poisson_hybrid PRIVATE POISSON_HYBRID=1)
+        target_link_libraries(poisson_hybrid PRIVATE poisson_hybrid_core poisson_mpi_solution)
+        foreach(target poisson_hybrid_core poisson_hybrid)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+            endif()
+        endforeach()
+
         if(BUILD_TESTING AND MPIEXEC_EXECUTABLE)
             add_executable(poisson_mpi_domain_tests tests/test_mpi_domain.cpp)
             target_link_libraries(poisson_mpi_domain_tests PRIVATE poisson_mpi_domain)
@@ -142,6 +159,49 @@ if(POISSON_ENABLE_MPI)
             if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
                 target_compile_options(poisson_mpi_solution_tests PRIVATE -Wall -Wextra -Wpedantic)
             endif()
+
+            add_executable(poisson_hybrid_operator_tests tests/test_hybrid_operator.cpp)
+            target_link_libraries(poisson_hybrid_operator_tests PRIVATE poisson_hybrid_core)
+            add_executable(poisson_hybrid_pcg_tests tests/test_hybrid_pcg.cpp)
+            target_link_libraries(poisson_hybrid_pcg_tests PRIVATE poisson_hybrid_core poisson_mpi_pcg poisson_omp_core)
+            foreach(target poisson_hybrid_operator_tests poisson_hybrid_pcg_tests)
+                if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+                endif()
+            endforeach()
+            # Include degeneracies P x 1 and 1 x T, both mandatory controls,
+            # uneven blocks and 4 x 2. CTest knows the worker count.
+            foreach(config 1x1 1x4 2x1 2x4 4x2)
+                string(REPLACE "x" ";" dims "${config}")
+                list(GET dims 0 p)
+                list(GET dims 1 t)
+                math(EXPR workers "${p} * ${t}")
+                foreach(kind operator pcg)
+                    add_test(NAME hybrid_${kind}_${config}
+                        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${p}"
+                            ${MPIEXEC_PREFLAGS} "$<TARGET_FILE:poisson_hybrid_${kind}_tests>"
+                            ${MPIEXEC_POSTFLAGS})
+                    set_tests_properties(hybrid_${kind}_${config} PROPERTIES
+                        PROCESSORS ${workers} TIMEOUT 120
+                        ENVIRONMENT "OMP_NUM_THREADS=${t};OMP_DYNAMIC=FALSE")
+                endforeach()
+            endforeach()
+            foreach(p 1 2)
+                add_test(NAME hybrid_cli_${p}x4
+                    COMMAND "${CMAKE_COMMAND}"
+                        "-DMPIEXEC=${MPIEXEC_EXECUTABLE}"
+                        "-DMPIEXEC_NUMPROC_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+                        "-DMPI_PREFLAGS=${MPIEXEC_PREFLAGS}"
+                        "-DMPI_POSTFLAGS=${MPIEXEC_POSTFLAGS}"
+                        "-DMPI_PROCS=${p}"
+                        "-DPOISSON_EXE=$<TARGET_FILE:poisson_hybrid>"
+                        "-DSOLUTION_FILE=${CMAKE_CURRENT_BINARY_DIR}/hybrid_cli_${p}x4.csv"
+                        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hybrid_cli.cmake")
+                math(EXPR workers "${p} * 4")
+                set_tests_properties(hybrid_cli_${p}x4 PROPERTIES
+                    PROCESSORS ${workers} TIMEOUT 120
+                    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=FALSE")
+            endforeach()
 
             set(_poisson_mpi_test_counts 1 2 4)
             if(POISSON_MPI_EXTENDED_TESTS)

@@ -1,4 +1,5 @@
 #include "pcg.hpp"
+#include "pcg_functional.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -94,10 +95,12 @@ void validate_rhs(const PoissonSystem& system,
 
 PCGResult solve_pcg_serial(const PoissonSystem& system,
                            const std::vector<double>& rhs,
-                           const PCGOptions& options) {
+                           const PCGOptions& options,
+                           const PCGObserver& observer) {
     if (!(options.update_tolerance > 0.0) ||
         !std::isfinite(options.update_tolerance) ||
-        options.max_iterations == 0) {
+        options.max_iterations == 0 ||
+        (options.test_reverse_step_at && !options.functional_control)) {
         throw std::invalid_argument("PCG: invalid tolerance or iteration limit");
     }
     validate_rhs(system, rhs);
@@ -122,6 +125,7 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
     }
     const double initial_norm = std::sqrt(initial_squared_norm);
     result.initial_residual_norm = initial_norm;
+    if (observer) observer(0, result.solution, r, 0.0);
 
     if (initial_norm == 0.0) {
         // A squared norm may underflow even for a nonzero RHS.
@@ -140,34 +144,77 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
     bool verify_exact = false;
     p = z;
     const std::size_t stride = system.stride();
+    const auto& inverse = system.inverse_diagonal();
+    const bool control = options.functional_control;
+    std::vector<double> candidate(control ? system.vector_size() : 0, 0.0);
+    detail::FunctionalValue<double> previous{};
+    const double growth_tolerance = detail::functional_relative_tolerance(unknowns);
 
     for (std::size_t iter = 0; iter < result.iteration_limit; ++iter) {
         const double curvature = system.apply_serial_and_dot(p, q);
         if (!(curvature > 0.0) || !std::isfinite(curvature)) {
             throw std::runtime_error("PCG breakdown: non-positive curvature");
         }
-        const double alpha = rho / curvature;
+        double alpha = rho / curvature;
         if (!(alpha > 0.0) || !std::isfinite(alpha)) {
             throw std::runtime_error("PCG breakdown: invalid step length");
         }
 
-        // Update x and recursive residual r in one traversal.
+        if (options.test_reverse_step_at == iter + 1) alpha = -alpha;
+        auto& trial = control ? candidate : result.solution;
+        detail::FunctionalValue<double> current{};
+        // Update candidate and recursive residual in one traversal.
         double update_squared_norm = 0.0;
+        double rho_next = 0.0;
         for (int j = 1; j < system.n(); ++j) {
             const std::size_t row = static_cast<std::size_t>(j) * stride;
             for (int i = 1; i < system.m(); ++i) {
                 const std::size_t k = row + static_cast<std::size_t>(i);
                 const double step = alpha * p[k];
-                result.solution[k] += step;
+                trial[k] = result.solution[k] + step;
                 r[k] -= alpha * q[k];
                 update_squared_norm += step * step;
+                z[k] = inverse[k] * r[k];
+                rho_next += r[k] * z[k];
+                if (control) detail::accumulate_recursive(rhs[k], r[k], trial[k],
+                    current.value, current.scale);
             }
         }
         if (!std::isfinite(update_squared_norm)) {
             throw std::runtime_error("PCG breakdown: non-finite update norm");
         }
         result.iterations = iter + 1;
+        if (control) {
+            if (!detail::valid_functional(current))
+                throw std::runtime_error("PCG breakdown: non-finite functional");
+            if (detail::significant_growth(previous, current, growth_tolerance)) {
+                ++result.functional_checks;
+                ++result.functional_rejections;
+                if (result.iterations >= result.iteration_limit) break;
+                // The accepted solution has never been overwritten.
+                recompute_residual(system, rhs, result.solution, q, r);
+                rho = apply_jacobi(system, r, z);
+                if (rho == 0.0) { verify_exact = true; break; }
+                p = z;
+                ++result.functional_restarts;
+                previous = {};
+                for (int j = 1; j < system.n(); ++j) {
+                    for (int i = 1; i < system.m(); ++i) {
+                        const auto k = static_cast<std::size_t>(j)*stride+i;
+                        detail::accumulate_recursive(rhs[k], r[k], result.solution[k],
+                            previous.value, previous.scale);
+                    }
+                }
+                if (!detail::valid_functional(previous))
+                    throw std::runtime_error("PCG breakdown: non-finite restart functional");
+                continue;
+            }
+            result.solution.swap(candidate);
+            previous = current;
+        }
+        ++result.accepted_iterations;
         result.final_update_norm_e = std::sqrt(cell_area * update_squared_norm);
+        if (observer) observer(result.iterations, result.solution, r, result.final_update_norm_e);
 
         if (result.final_update_norm_e < options.update_tolerance) {
             result.converged = true;
@@ -175,7 +222,8 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
             break;
         }
 
-        const double rho_next = apply_jacobi(system, r, z);
+        if (rho_next < 0.0 || !std::isfinite(rho_next))
+            throw std::runtime_error("PCG breakdown: invalid preconditioned residual");
         if (rho_next == 0.0) {
             // Do not divide by zero on the next step. Confirm at exit,
             // even if this was the last permitted iteration.
@@ -213,8 +261,9 @@ PCGResult solve_pcg_serial(const PoissonSystem& system,
 }
 
 PCGResult solve_pcg_serial(const PoissonSystem& system,
-                           const PCGOptions& options) {
-    return solve_pcg_serial(system, system.rhs(), options);
+                           const PCGOptions& options,
+                           const PCGObserver& observer) {
+    return solve_pcg_serial(system, system.rhs(), options, observer);
 }
 
 } // namespace poisson
