@@ -66,6 +66,35 @@ __global__ void update_kernel(int nx, int n, double alpha, const double* x,
     }
     emit<4>(s, out);
 }
+__global__ void recover_kernel(int nx, int n, const double* x,
+    const double* b, const double* inverse, const double* q,
+    double* r, double* z, double* p, Sums* out) {
+    Sums s = {{0, 0, 0, 0}};
+    for (long long t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
+         t += gridDim.x * blockDim.x) {
+        int k = padded(static_cast<int>(t), nx);
+        double rt = b[k] - q[k], zt = inverse[k] * rt;
+        r[k] = rt; z[k] = zt; p[k] = zt;
+        s.v[0] += rt * zt;
+        s.v[1] += rt * rt;
+        double bx = b[k] * x[k], rx = rt * x[k];
+        s.v[2] -= 0.5 * (bx + rx);
+        s.v[3] += 0.5 * (fabs(bx) + fabs(rx));
+    }
+    emit<4>(s, out);
+}
+__global__ void residual_kernel(int nx, int n, const double* b,
+    const double* q, Sums* out) {
+    Sums s = {{0, 0, 0, 0}};
+    for (long long t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
+         t += gridDim.x * blockDim.x) {
+        int k = padded(static_cast<int>(t), nx);
+        double rt = b[k] - q[k];
+        s.v[0] += rt * rt;
+        s.v[1] += rt != 0.0 ? 1.0 : 0.0;
+    }
+    emit<2>(s, out);
+}
 __global__ void direction_kernel(int nx, int n, double beta,
     const double* z, double* p) {
     for (long long t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
@@ -138,6 +167,21 @@ cudaError_t update(int nx, int ny, double alpha, const double* x,
     update_kernel<<<blocks, threads>>>(nx, n, alpha, x, b, inverse, p, q, r, z,
         trial, work.first);
     return finish<4>(blocks, work, host);
+}
+cudaError_t recover(int nx, int ny, const double* x, const double* b,
+    const double* inverse, const double* q, double* r, double* z, double* p,
+    Workspace work, Sums* host) {
+    if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;
+    int n = nx * ny, blocks = blocks_for(n);
+    recover_kernel<<<blocks, threads>>>(nx, n, x, b, inverse, q, r, z, p, work.first);
+    return finish<4>(blocks, work, host);
+}
+cudaError_t residual(int nx, int ny, const double* b, const double* q,
+    Workspace work, Sums* host) {
+    if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;
+    int n = nx * ny, blocks = blocks_for(n);
+    residual_kernel<<<blocks, threads>>>(nx, n, b, q, work.first);
+    return finish<2>(blocks, work, host);
 }
 cudaError_t direction(int nx, int ny, double beta, const double* z, double* p) {
     if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;

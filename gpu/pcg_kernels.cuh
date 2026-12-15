@@ -18,5 +18,12 @@ cudaError_t update(int nx, int ny, double alpha, const double* x,
                    const double* b, const double* inverse, const double* p,
                    const double* q, double* r, double* z, double* trial,
                    Workspace work, Sums* host);
+// Rebuild r=b-Ax, z=D^-1 r and p=z. Sums: rho, ||r||^2, J, scale.
+cudaError_t recover(int nx, int ny, const double* x, const double* b,
+                    const double* inverse, const double* q, double* r,
+                    double* z, double* p, Workspace work, Sums* host);
+// Sums: ||b-Ax||^2 and the count of nonzero residual components.
+cudaError_t residual(int nx, int ny, const double* b, const double* q,
+                     Workspace work, Sums* host);
 cudaError_t direction(int nx, int ny, double beta, const double* z, double* p);
 }
