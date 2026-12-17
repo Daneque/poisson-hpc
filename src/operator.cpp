@@ -25,8 +25,6 @@ PoissonSystem::PoissonSystem(const Grid& grid)
     const double penalty = 1.0 / (epsilon_ * epsilon_);
     const double laplace_diagonal = 2.0 * (inv_hx2_ + inv_hy2_);
 
-    // Exact eigenvalue of the discrete Laplacian on sin(x+y).
-    // Using sin(h/2) avoids cancellation in cos(h)-1 for small h.
     const double sx = std::sin(0.5 * grid.hx()) / grid.hx();
     const double sy = std::sin(0.5 * grid.hy()) / grid.hy();
 
@@ -44,7 +42,6 @@ PoissonSystem::PoissonSystem(const Grid& grid)
 
     const auto& fraction = grid.fractions();
 
-    // Construct diagonal, inverse diagonal and right-hand side.
     for (int j = 1; j < n_; ++j) {
         const double yj = grid.y(j);
         const std::size_t row =
@@ -61,9 +58,6 @@ PoissonSystem::PoissonSystem(const Grid& grid)
             diagonal_[k] = d;
             inverse_diagonal_[k] = 1.0 / d;
 
-            // F_ij = theta_ij because f(x,y) = 1.
-            // For s = v-v0:
-            // A*s = F + Delta_h(v0).
             rhs_[k] = theta +
                 sine_laplacian_factor *
                 std::sin(grid.x(i) + yj);
@@ -90,24 +84,19 @@ void PoissonSystem::apply_serial(
         );
     }
 
-    // Boundary values are not unknowns.
-    // Keep output boundary exactly zero.
 
-    // Bottom boundary.
     std::fill(
         output.begin(),
         output.begin() + stride_,
         0.0
     );
 
-    // Top boundary.
     std::fill(
         output.end() - stride_,
         output.end(),
         0.0
     );
 
-    // Left and right boundaries.
     for (int j = 1; j < n_; ++j) {
         const std::size_t row =
             static_cast<std::size_t>(j) * stride_;
@@ -116,8 +105,6 @@ void PoissonSystem::apply_serial(
         output[row + static_cast<std::size_t>(m_)] = 0.0;
     }
 
-    // Apply matrix-free five-point stencil.
-    // The input boundary must already be zero.
     for (int j = 1; j < n_; ++j) {
         const std::size_t row =
             static_cast<std::size_t>(j) * stride_;

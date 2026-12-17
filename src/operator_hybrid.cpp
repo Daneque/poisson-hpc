@@ -33,12 +33,10 @@ void apply_for(const MpiPoissonSystem& system, std::vector<double>& input,
     #pragma omp master
     {
         if constexpr (WithDot) curvature = 0.0;
-        // A communication failure cannot safely unwind one thread out of a team.
         try { domain.exchange_halo(input); }
         catch (...) { MPI_Abort(domain.communicator(), 1); std::abort(); }
     }
     #pragma omp barrier
-    // Separate compile-time kernels avoid an unnecessary dot on recovery/exit.
     if constexpr (WithDot) {
         #pragma omp for schedule(static) reduction(+:curvature)
         for (int j = 0; j <= block.ny+1; ++j) {

@@ -1,3 +1,5 @@
+#include <omp.h>
+#include "pcg_profile.hpp"
 #include "pcg_omp.hpp"
 #include "operator_omp.hpp"
 #include "pcg_functional.hpp"
@@ -40,11 +42,12 @@ double validate_rhs_and_norm(const PoissonSystem& system,
     return std::sqrt(squared_norm);
 }
 
-} // namespace
+}
 
 PCGResult solve_pcg_omp(const PoissonSystem& system,
                         const std::vector<double>& rhs,
                         const PCGOptions& options) {
+    profiling::Timer setup_timer(profiling::Init);
     if (!(options.update_tolerance > 0.0) ||
         !std::isfinite(options.update_tolerance) ||
         options.max_iterations == 0 ||
@@ -71,8 +74,6 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
         return result;
     }
 
-    // Boundary positions are initialized to zero and remain zero.
-    // Input and output buffers remain separate for every stencil evaluation.
     std::vector<double> r(rhs);
     std::vector<double> z(system.vector_size(), 0.0);
     std::vector<double> p(system.vector_size(), 0.0);
@@ -101,8 +102,7 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
     int true_nonzero = 0;
     int breakdown = 0;
 
-    // Only ONE OpenMP team for the entire iterative solve.
-    // Worksharing constructs have implicit barriers unless stated otherwise.
+    setup_timer.stop();
     #pragma omp parallel default(none) \
         shared(system, rhs, options, result, r, z, p, q, inv_diag, stride, \
                initial_norm, cell_area, rho, next_rho, curvature, update_squared, \
@@ -110,7 +110,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                need_final_residual, verify_exact, true_nonzero, breakdown, control, candidate, \
                previous, functional, functional_scale, rejected, growth_tolerance)
     {
-        // Initialization: z = M^-1*r, p=z, rho=r^T*z (one fused pass).
+        profiling::Timer init_timer(profiling::Init);
+        profiling::record_threads(omp_get_num_threads());
         #pragma omp for schedule(static) reduction(+:rho)
         for (int j = 1; j < system.n(); ++j) {
             const std::size_t row = static_cast<std::size_t>(j) * stride;
@@ -129,12 +130,14 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
         }
 
+        init_timer.stop();
         while (!stop) {
             #pragma omp single
             { curvature = 0.0; }
 
-            // q=A*p and curvature=p^T*q in a SINGLE memory traversal.
+            profiling::Timer apply_timer(profiling::Apply);
             apply_operator_and_dot_omp_for(system, p, q, curvature);
+            apply_timer.stop();
 
             #pragma omp single
             {
@@ -156,9 +159,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
             if (stop) break;
 
-            // Candidate buffer is swapped only after every thread completes the update.
-            // Fuse the monitor and Jacobi with the existing update traversal.
             auto& trial = control ? candidate : result.solution;
+            profiling::Timer update_timer(profiling::Update);
             #pragma omp for schedule(static) reduction(+:update_squared,next_rho,functional,functional_scale)
             for (int j = 1; j < system.n(); ++j) {
                 const std::size_t row = static_cast<std::size_t>(j) * stride;
@@ -174,6 +176,7 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                         functional, functional_scale);
                 }
             }
+            update_timer.stop();
             #pragma omp single
             {
                 ++result.iterations;
@@ -228,8 +231,9 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
             if (stop) break;
             if (rejected) {
-                // Roll back by retaining the accepted buffer. Reset the residual,
-                // Jacobi direction and monitor baseline in one parallel pass.
+
+profiling::Timer restart_timer(profiling::Restart);
+
                 apply_operator_omp_for(system, result.solution, q);
                 #pragma omp for schedule(static) reduction(+:rho,functional,functional_scale)
                 for (int j = 1; j < system.n(); ++j) {
@@ -260,6 +264,7 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                 continue;
             }
 
+            profiling::Timer dir_timer(profiling::Direction);
             #pragma omp for schedule(static)
             for (int j = 1; j < system.n(); ++j) {
                 const std::size_t row = static_cast<std::size_t>(j) * stride;
@@ -270,14 +275,15 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
             }
         }
 
-        // Reuse the usual exit diagnostic to verify a zero-rho candidate.
-        // All threads take the same branch; no exceptions inside the team.
         #pragma omp single
         {
             need_final_residual = (breakdown == 0);
             true_squared = 0.0;
         }
         if (need_final_residual) {
+
+profiling::Timer residual_timer(profiling::Residual);
+
             apply_operator_omp_for(system, result.solution, q);
             #pragma omp for schedule(static) reduction(+:true_squared) reduction(|:true_nonzero)
             for (int j = 1; j < system.n(); ++j) {
@@ -308,9 +314,8 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
                 }
             }
         }
-    } // single persistent parallel region
+    }
 
-    // Throwing inside an OpenMP structured block would be unsafe.
     if (breakdown == 9) {
         throw std::runtime_error("OpenMP PCG breakdown: zero rho with nonzero true residual");
     }
@@ -326,4 +331,4 @@ PCGResult solve_pcg_omp(const PoissonSystem& system,
     return solve_pcg_omp(system, system.rhs(), options);
 }
 
-} // namespace poisson
+}

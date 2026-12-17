@@ -1,9 +1,11 @@
+#include <cstdio>
 #include "geometry.hpp"
 #include "grid.hpp"
 #include "mpi_domain.hpp"
 #include "mpi_solution.hpp"
 #include "operator_mpi.hpp"
 #include "pcg_gpu.hpp"
+#include "pcg_profile.hpp"
 
 #include <mpi.h>
 
@@ -258,6 +260,12 @@ int run(int argc, char* argv[], int rank) {
         double maximum=reduce_double(domain.communicator(),values[i],MPI_MAX);
         if(domain.rank()==0) std::cout << "GPU phase " << labels[i] << " (s): " << std::setprecision(12) << maximum << '\n';
     }
+    if(poisson::profiling::enabled()) {
+        const char* detail_labels[]={"apply kernel","update kernel","recover kernel","residual kernel","direction kernel","reduction kernels","scalar D2H","initial H2D","solution D2H","cleanup","initial recover inclusive","restart inclusive","final check inclusive"};
+        const double detail_values[]={gpu_times.apply_kernel,gpu_times.update_kernel,gpu_times.recover_kernel,gpu_times.residual_kernel,gpu_times.direction_kernel,gpu_times.reduction_kernel,gpu_times.scalar_d2h,gpu_times.initial_h2d,gpu_times.solution_d2h,gpu_times.cleanup,gpu_times.initial_recover,gpu_times.restart_inclusive,gpu_times.final_check};
+        for(int i=0;i<13;++i){double maximum=reduce_double(domain.communicator(),detail_values[i],MPI_MAX);if(domain.rank()==0)std::cout<<"GPU detail "<<detail_labels[i]<<" (s): "<<std::setprecision(12)<<maximum<<'\n';}
+    }
+    const double diagnostics_start=MPI_Wtime();
     const GridStats local = calculate_local_stats(domain, system, result, bounds, geometry);
     const long long inside = reduce_count(domain.communicator(), local.inside);
     const long long boundary = reduce_count(domain.communicator(), local.boundary);
@@ -270,6 +278,10 @@ int run(int argc, char* argv[], int rank) {
     const double max_v = reduce_double(domain.communicator(), local.max_v, MPI_MAX);
     const double probe_s = reduce_double(domain.communicator(), local.probe_s, MPI_SUM);
 
+    if(poisson::profiling::enabled()) {
+        const double diagnostics_seconds=reduce_double(domain.communicator(),MPI_Wtime()-diagnostics_start,MPI_MAX);
+        if(domain.rank()==0)std::cout<<"Profile diagnostics (s): "<<std::setprecision(12)<<diagnostics_seconds<<'\n';
+    }
     if (cli.save_solution) {
         const std::vector<double> full = poisson::gather_mpi_solution(domain, result.solution);
         if (domain.rank() == 0) {
@@ -341,9 +353,12 @@ int run(int argc, char* argv[], int rank) {
 }
 
 int main(int argc, char* argv[]) {
+    using ProfileClock=poisson::profiling::Clock;
+    const auto program_start=ProfileClock::now();
     if (MPI_Init(&argc, &argv) != MPI_SUCCESS) {
         return 1;
     }
+    const double mpi_init_seconds=std::chrono::duration<double>(ProfileClock::now()-program_start).count();
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     int code = 0;
@@ -354,8 +369,17 @@ int main(int argc, char* argv[]) {
         MPI_Abort(MPI_COMM_WORLD, 1);
         return 1;
     }
+    const auto finalize_start=ProfileClock::now();
     if (MPI_Finalize() != MPI_SUCCESS) {
         return 1;
+    }
+    const auto program_end=ProfileClock::now();
+    {
+        char line[256];
+        std::snprintf(line,sizeof(line),"Profile rank %d program_seconds=%.12f mpi_init_seconds=%.12f mpi_finalize_seconds=%.12f",rank,
+            std::chrono::duration<double>(program_end-program_start).count(),mpi_init_seconds,
+            std::chrono::duration<double>(program_end-finalize_start).count());
+        std::cout << line << std::endl;
     }
     return code;
 }

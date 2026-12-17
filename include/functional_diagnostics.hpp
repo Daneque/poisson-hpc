@@ -5,7 +5,6 @@
 #include <vector>
 
 namespace poisson {
-// This experiment is observational only; no restart or new stopping rule.
 enum class FunctionalMode { Recursive, Direct, Full };
 FunctionalMode parse_functional_mode(const std::string& value);
 
@@ -29,4 +28,4 @@ private:
     std::vector<double> ax_;
     std::vector<Sample> samples_;
 };
-} // namespace poisson
+}

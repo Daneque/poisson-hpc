@@ -1,3 +1,4 @@
+#include "pcg_profile.hpp"
 #include "mpi_domain.hpp"
 
 #include <algorithm>
@@ -150,6 +151,7 @@ MpiDomain::~MpiDomain() {
 }
 
 void MpiDomain::exchange_halo(std::vector<double>& values) const {
+    profiling::Timer halo_timer(profiling::Halo);
     if (values.size() != vector_size()) {
         throw std::invalid_argument("Halo exchange: incorrect local vector size");
     }

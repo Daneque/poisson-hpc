@@ -1,3 +1,4 @@
+#include "pcg_profile.hpp"
 #include "pcg_mpi.hpp"
 #include "pcg_functional.hpp"
 
@@ -9,6 +10,7 @@
 
 namespace poisson {
 namespace {
+int timed_allreduce(const void* a,void* b,int n,MPI_Datatype dt,MPI_Op op,MPI_Comm comm){ profiling::Timer t(profiling::Allreduce); return MPI_Allreduce(a,b,n,dt,op,comm); }
 
 void check_mpi(int code, const char* operation) {
     if (code != MPI_SUCCESS) {
@@ -18,15 +20,14 @@ void check_mpi(int code, const char* operation) {
 
 double global_sum(const MpiDomain& domain, double local) {
     double global = 0.0;
-    check_mpi(MPI_Allreduce(&local, &global, 1, MPI_DOUBLE, MPI_SUM,
+    check_mpi(timed_allreduce(&local, &global, 1, MPI_DOUBLE, MPI_SUM,
                             domain.communicator()), "MPI_Allreduce");
     return global;
 }
 
-// Both independent sums share one collective operation.
 void global_sum_pair(const MpiDomain& domain, const double (&local)[2],
                      double (&global)[2]) {
-    check_mpi(MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM,
+    check_mpi(timed_allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM,
                             domain.communicator()), "MPI_Allreduce");
 }
 
@@ -100,6 +101,7 @@ void validate_inputs(const MpiPoissonSystem& system,
 PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
                         const std::vector<double>& rhs,
                         const PCGOptions& options) {
+    profiling::Timer init_timer(profiling::Init);
     const auto& domain = system.domain();
     validate_inputs(system, rhs, options);
 
@@ -124,7 +126,6 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
     const double initial_norm = std::sqrt(initial_squared_norm);
     result.initial_residual_norm = initial_norm;
     if (initial_norm == 0.0) {
-        // Ignore ghost slots; every rank must agree on exactness.
         double local_nonzero = 0.0;
         const auto& block = domain.block();
         for (int j = 1; j <= block.ny; ++j) {
@@ -155,8 +156,12 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
     detail::FunctionalValue<double> previous{};
     const double growth_tolerance = detail::functional_relative_tolerance(unknowns);
 
+    init_timer.stop();
     for (std::size_t iter = 0; iter < result.iteration_limit; ++iter) {
-        const double curvature = global_sum(domain, system.apply_and_dot(p, q));
+        profiling::Timer apply_timer(profiling::Apply);
+        const double local_curvature=system.apply_and_dot(p,q);
+        apply_timer.stop();
+        const double curvature=global_sum(domain,local_curvature);
         if (!(curvature > 0.0) || !std::isfinite(curvature)) {
             throw std::runtime_error("MPI PCG breakdown: non-positive curvature");
         }
@@ -167,8 +172,7 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
 
         if (options.test_reverse_step_at == iter + 1) alpha = -alpha;
         auto& trial = control ? candidate : result.solution;
-        // Two Allreduce calls total on an ordinary iteration. When enabled,
-        // J and its scale travel with the already-required pair of sums.
+        profiling::Timer update_timer(profiling::Update);
         double local[4]{};
         for (int j = 1; j <= block.ny; ++j) {
             const std::size_t row = static_cast<std::size_t>(j) * stride;
@@ -185,8 +189,9 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
             }
         }
 
+        update_timer.stop();
         double global[4]{};
-        check_mpi(MPI_Allreduce(local, global, control ? 4 : 2, MPI_DOUBLE, MPI_SUM,
+        check_mpi(timed_allreduce(local, global, control ? 4 : 2, MPI_DOUBLE, MPI_SUM,
             domain.communicator()), "MPI_Allreduce PCG update");
         const double squared_norm = global[0];
         const double rho_next = global[1];
@@ -202,6 +207,7 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
                 ++result.functional_checks;
                 ++result.functional_rejections;
                 if (result.iterations >= result.iteration_limit) break;
+                profiling::Timer restart_timer(profiling::Restart);
                 system.apply(result.solution, q);
                 double local_restart[3]{};
                 for (int j = 1; j <= block.ny; ++j) {
@@ -217,7 +223,7 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
                     }
                 }
                 double global_restart[3]{};
-                check_mpi(MPI_Allreduce(local_restart, global_restart, 3, MPI_DOUBLE, MPI_SUM,
+                check_mpi(timed_allreduce(local_restart, global_restart, 3, MPI_DOUBLE, MPI_SUM,
                     domain.communicator()), "MPI_Allreduce PCG restart");
                 rho = global_restart[0];
                 previous = {global_restart[1], global_restart[2]};
@@ -250,6 +256,7 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
         if (!std::isfinite(beta) || beta < 0.0) {
             throw std::runtime_error("MPI PCG breakdown: invalid beta");
         }
+        profiling::Timer dir_timer(profiling::Direction);
         for (int j = 1; j <= block.ny; ++j) {
             const std::size_t row = static_cast<std::size_t>(j) * stride;
             for (int i = 1; i <= block.nx; ++i) {
@@ -257,12 +264,12 @@ PCGResult solve_pcg_mpi(const MpiPoissonSystem& system,
                 p[k] = z[k] + beta * p[k];
             }
         }
+        dir_timer.stop();
         rho = rho_next;
     }
 
+    profiling::Timer residual_timer(profiling::Residual);
     system.apply(result.solution, q);
-    // The second scalar flags any nonzero true residual component.
-    // Reduce it together with the existing exit diagnostic (not per iteration).
     double local_residual[2] = {0.0, 0.0};
     for (int j = 1; j <= block.ny; ++j) {
         const std::size_t row = static_cast<std::size_t>(j) * stride;

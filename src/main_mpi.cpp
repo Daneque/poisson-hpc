@@ -1,3 +1,5 @@
+#include <cstdio>
+#include "pcg_profile.hpp"
 #include "geometry.hpp"
 #include "grid.hpp"
 #include "mpi_domain.hpp"
@@ -247,6 +249,9 @@ int run(int argc, char* argv[], int rank) {
     const double assembly_seconds = reduce_double(domain.communicator(), assembly_local, MPI_MAX);
 
     check_mpi(MPI_Barrier(domain.communicator()), "MPI_Barrier before PCG");
+    poisson::profiling::Profile profile;
+    const bool prof=poisson::profiling::enabled();
+    poisson::profiling::Attach attach(prof?&profile:nullptr);
     const double solve_start = MPI_Wtime();
 #ifdef POISSON_HYBRID
     int actual_threads = 0;
@@ -256,11 +261,13 @@ int run(int argc, char* argv[], int rank) {
 #endif
     const double solve_local = MPI_Wtime() - solve_start;
     const double solve_seconds = reduce_double(domain.communicator(), solve_local, MPI_MAX);
+    if(prof){double maximum[poisson::profiling::Count]{};check_mpi(MPI_Reduce(profile.seconds.data(),maximum,poisson::profiling::Count,MPI_DOUBLE,MPI_MAX,0,domain.communicator()),"MPI_Reduce profile");if(domain.rank()==0)poisson::profiling::print(maximum);}
 
 #ifdef POISSON_HYBRID
     const int min_threads = static_cast<int>(reduce_double(domain.communicator(), actual_threads, MPI_MIN));
     const int max_threads = static_cast<int>(reduce_double(domain.communicator(), actual_threads, MPI_MAX));
 #endif
+    const double diagnostics_start=MPI_Wtime();
     const GridStats local = calculate_local_stats(domain, system, result, bounds, geometry);
     const long long inside = reduce_count(domain.communicator(), local.inside);
     const long long boundary = reduce_count(domain.communicator(), local.boundary);
@@ -273,6 +280,10 @@ int run(int argc, char* argv[], int rank) {
     const double max_v = reduce_double(domain.communicator(), local.max_v, MPI_MAX);
     const double probe_s = reduce_double(domain.communicator(), local.probe_s, MPI_SUM);
 
+    if(poisson::profiling::enabled()) {
+        const double diagnostics_seconds=reduce_double(domain.communicator(),MPI_Wtime()-diagnostics_start,MPI_MAX);
+        if(domain.rank()==0)std::cout<<"Profile diagnostics (s): "<<std::setprecision(12)<<diagnostics_seconds<<'\n';
+    }
     if (cli.save_solution) {
         const std::vector<double> full = poisson::gather_mpi_solution(domain, result.solution);
         if (domain.rank() == 0) {
@@ -351,6 +362,8 @@ int run(int argc, char* argv[], int rank) {
 }
 
 int main(int argc, char* argv[]) {
+    using ProfileClock=poisson::profiling::Clock;
+    const auto program_start=ProfileClock::now();
 #ifdef POISSON_HYBRID
     int provided = MPI_THREAD_SINGLE;
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) return 1;
@@ -364,6 +377,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 #endif
+    const double mpi_init_seconds=std::chrono::duration<double>(ProfileClock::now()-program_start).count();
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     int code = 0;
@@ -374,8 +388,17 @@ int main(int argc, char* argv[]) {
         MPI_Abort(MPI_COMM_WORLD, 1);
         return 1;
     }
+    const auto finalize_start=ProfileClock::now();
     if (MPI_Finalize() != MPI_SUCCESS) {
         return 1;
+    }
+    const auto program_end=ProfileClock::now();
+    {
+        char line[256];
+        std::snprintf(line,sizeof(line),"Profile rank %d program_seconds=%.12f mpi_init_seconds=%.12f mpi_finalize_seconds=%.12f",rank,
+            std::chrono::duration<double>(program_end-program_start).count(),mpi_init_seconds,
+            std::chrono::duration<double>(program_end-finalize_start).count());
+        std::cout << line << std::endl;
     }
     return code;
 }

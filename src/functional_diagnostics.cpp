@@ -8,8 +8,6 @@
 
 namespace poisson {
 namespace {
-// Compensated long-double accumulation: reduces the summation error of the
-// measurement itself. It is not a proof of exact arithmetic.
 struct Sum {
     long double total = 0, correction = 0;
     void add(long double x) {
@@ -58,19 +56,16 @@ void FunctionalDiagnostics::observe(std::size_t iteration, const std::vector<dou
                 sd.add(std::abs(axx)+std::abs(bx));
             }
             if (full) {
-                // Independent higher-precision evaluation of the SAME stored
-                // discrete coefficients (not a different discretization).
                 const long double a = static_cast<long double>(d[k])*x
                     - hx*(static_cast<long double>(s[k-1])+s[k+1])
                     - hy*(static_cast<long double>(s[k-stride])+s[k+stride]);
                 const long double axx = 0.5L*a*x;
                 jref.add(axx-bx);
-                // Bound-like magnitude indicator includes stencil cancellation.
                 sref.add(0.5L*std::abs(x)*(std::abs(static_cast<long double>(d[k])*x)
                     + hx*(std::abs(static_cast<long double>(s[k-1]))+std::abs(static_cast<long double>(s[k+1])))
                     + hy*(std::abs(static_cast<long double>(s[k-stride]))+std::abs(static_cast<long double>(s[k+stride]))))
                     + std::abs(bx));
-                const double true_r = b[k]-ax_[k]; // same operator as solver exit
+                const double true_r = b[k]-ax_[k];
                 const long double g = static_cast<long double>(r[k])-true_r;
                 gap.add(g*g);
                 rt.add(static_cast<long double>(true_r)*true_r);
@@ -113,4 +108,4 @@ void FunctionalDiagnostics::write_csv(const std::string& path) const {
     out.close();
     if (!out) throw std::runtime_error("Failed to write functional trace: " + path);
 }
-} // namespace poisson
+}

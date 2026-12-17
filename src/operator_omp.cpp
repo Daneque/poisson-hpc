@@ -14,7 +14,7 @@ inline double stencil_value(const double* input, const double* diagonal,
          - inv_hy2 * (input[k - stride] + input[k + stride]);
 }
 
-} // namespace
+}
 
 void apply_operator_omp_for(const PoissonSystem& system,
                             const std::vector<double>& input,
@@ -71,4 +71,4 @@ void apply_operator_and_dot_omp_for(const PoissonSystem& system,
     }
 }
 
-} // namespace poisson
+}

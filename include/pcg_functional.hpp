@@ -8,16 +8,10 @@
 
 namespace poisson::detail {
 
-// Cheap monitor: sum in double in the existing update loop. The scale is
-// deliberately separate from |J|, which can be small due to cancellation.
 template <class Real> struct FunctionalValue {
     Real value = 0;
     Real scale = 0;
 };
-// Shared global-size tolerance, independent of rank/thread decomposition.
-// A naive sum of N terms has a rounding error of order N*epsilon
-// times the absolute sum. Use a conservative safety factor for the two
-// evaluations and their comparison. This is not a bound on residual drift.
 inline double functional_relative_tolerance(std::size_t unknowns) noexcept {
     return std::max(64.0, 8.0 * static_cast<double>(unknowns)) *
         std::numeric_limits<double>::epsilon();
@@ -42,4 +36,4 @@ inline void accumulate_recursive(double b, double r, double x,
     scale += 0.5 * (std::abs(bx) + std::abs(rx));
 }
 
-} // namespace poisson::detail
+}

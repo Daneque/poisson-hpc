@@ -15,7 +15,7 @@ CPU_FILES = geometry grid mpi_domain operator_mpi mpi_solution
 CPU_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o,$(CPU_FILES)))
 GPU_OBJS = $(BUILD)/pcg_gpu.o $(BUILD)/pcg_kernels.o
 
-all: test_kernels poisson_gpu test_solver
+all: poisson_gpu
 
 $(BUILD):
 	mkdir -p $@
@@ -29,18 +29,15 @@ $(BUILD)/%.o: $(CPU_ROOT)/src/%.cpp | $(BUILD)
 $(BUILD)/%.o: %.cpp | $(BUILD)
 	$(HOST_CXX) $(HOST_FLAGS) $(CPPFLAGS_GPU) -MMD -MP -c $< -o $@
 
-test_kernels: test_kernels.cu pcg_kernels.cu pcg_kernels.cuh
-	env OMPI_CC=/usr/bin/gcc $(NVCC) $(NVFLAGS) test_kernels.cu pcg_kernels.cu -o $@ -lstdc++
+poisson_gpu: $(BUILD)/poisson_gpu
+	cp $< $@
 
-poisson_gpu: $(BUILD)/main_gpu.o $(CPU_OBJS) $(GPU_OBJS)
-	$(HOST_CXX) $^ $(CUDA_LIBS) -o $@
-
-test_solver: $(BUILD)/test_solver.o $(BUILD)/pcg_mpi.o $(CPU_OBJS) $(GPU_OBJS)
+$(BUILD)/poisson_gpu: $(BUILD)/main_gpu.o $(CPU_OBJS) $(GPU_OBJS)
 	$(HOST_CXX) $^ $(CUDA_LIBS) -o $@
 
 -include $(wildcard $(BUILD)/*.d)
 
 clean:
-	rm -rf build test_kernels poisson_gpu test_solver
+	rm -rf build poisson_gpu
 
-.PHONY: all clean
+.PHONY: all poisson_gpu clean

@@ -1,6 +1,7 @@
 #include "pcg_kernels.cuh"
 #include <climits>
 #include <cmath>
+#include <chrono>
 
 namespace poisson_gpu {
 namespace {
@@ -20,7 +21,6 @@ __device__ int padded(int t, int nx) {
 }
 template<int K>
 __device__ void emit(Sums s, Sums* out) {
-    // All lanes participate, including lanes with no interior cells.
     for (int d = 16; d > 0; d >>= 1) {
         #pragma unroll
         for (int k = 0; k < K; ++k)
@@ -131,6 +131,7 @@ template<int K>
 cudaError_t finish(int blocks, Workspace work, Sums* host) {
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return e;
+    if(work.timing) { e=cudaEventRecord(work.timing->after_main); if(e!=cudaSuccess)return e; }
     int n = blocks * warps;
     Sums* in = work.first;
     Sums* out = work.second;
@@ -145,7 +146,19 @@ cudaError_t finish(int blocks, Workspace work, Sums* host) {
     finish_kernel<K><<<1, 32>>>(in, n, out);
     e = cudaGetLastError();
     if (e != cudaSuccess) return e;
-    return cudaMemcpy(host, out, sizeof(Sums), cudaMemcpyDeviceToHost);
+    if(!work.timing) return cudaMemcpy(host, out, sizeof(Sums), cudaMemcpyDeviceToHost);
+    auto& t=*work.timing;
+    e=cudaEventRecord(t.after_reduce); if(e!=cudaSuccess)return e;
+    e=cudaEventSynchronize(t.after_reduce); if(e!=cudaSuccess)return e;
+    float a=0, b=0;
+    e=cudaEventElapsedTime(&a,t.start,t.after_main); if(e!=cudaSuccess)return e;
+    e=cudaEventElapsedTime(&b,t.after_main,t.after_reduce); if(e!=cudaSuccess)return e;
+    *t.main_seconds += 0.001*static_cast<double>(a);
+    t.reduction_seconds += 0.001*static_cast<double>(b);
+    const auto start=std::chrono::steady_clock::now();
+    e=cudaMemcpy(host,out,sizeof(Sums),cudaMemcpyDeviceToHost);
+    t.scalar_copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return e;
 }
 }
 int workspace_size(int nx, int ny) {
@@ -156,6 +169,7 @@ cudaError_t apply_dot(int nx, int ny, double ax, double ay,
     Workspace work, Sums* host) {
     if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;
     int n = nx * ny, b = blocks_for(n);
+    if(work.timing) { const auto e=cudaEventRecord(work.timing->start); if(e!=cudaSuccess)return e; }
     apply_kernel<<<b, threads>>>(nx, n, ax, ay, diagonal, p, q, work.first);
     return finish<1>(b, work, host);
 }
@@ -164,6 +178,7 @@ cudaError_t update(int nx, int ny, double alpha, const double* x,
     double* r, double* z, double* trial, Workspace work, Sums* host) {
     if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;
     int n = nx * ny, blocks = blocks_for(n);
+    if(work.timing) { const auto e=cudaEventRecord(work.timing->start); if(e!=cudaSuccess)return e; }
     update_kernel<<<blocks, threads>>>(nx, n, alpha, x, b, inverse, p, q, r, z,
         trial, work.first);
     return finish<4>(blocks, work, host);
@@ -173,6 +188,7 @@ cudaError_t recover(int nx, int ny, const double* x, const double* b,
     Workspace work, Sums* host) {
     if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;
     int n = nx * ny, blocks = blocks_for(n);
+    if(work.timing) { const auto e=cudaEventRecord(work.timing->start); if(e!=cudaSuccess)return e; }
     recover_kernel<<<blocks, threads>>>(nx, n, x, b, inverse, q, r, z, p, work.first);
     return finish<4>(blocks, work, host);
 }
@@ -180,6 +196,7 @@ cudaError_t residual(int nx, int ny, const double* b, const double* q,
     Workspace work, Sums* host) {
     if (!valid_shape(nx, ny)) return cudaErrorInvalidValue;
     int n = nx * ny, blocks = blocks_for(n);
+    if(work.timing) { const auto e=cudaEventRecord(work.timing->start); if(e!=cudaSuccess)return e; }
     residual_kernel<<<blocks, threads>>>(nx, n, b, q, work.first);
     return finish<2>(blocks, work, host);
 }

@@ -1,3 +1,4 @@
+#include "pcg_profile.hpp"
 #include "pcg_hybrid.hpp"
 #include "pcg_functional.hpp"
 #include <omp.h>
@@ -10,10 +11,9 @@
 
 namespace poisson {
 namespace {
-// Called by the MPI-initializing thread only. Communication errors are fatal:
-// do not throw across an OpenMP structured block or strand other ranks.
 template<class T>
 void sum(const MpiDomain& domain, const T* local, T* global, int count, MPI_Datatype type) {
+    profiling::Timer reduce_timer(profiling::Allreduce);
     if (MPI_Allreduce(local, global, count, type, MPI_SUM, domain.communicator()) != MPI_SUCCESS) {
         MPI_Abort(domain.communicator(), 1);
         std::abort();
@@ -43,6 +43,9 @@ void validate(const MpiPoissonSystem& system, const std::vector<double>& rhs,
 
 PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
     const std::vector<double>& rhs, const PCGOptions& options, int* threads_used) {
+
+    profiling::Timer setup_timer(profiling::Init);
+
     detail::require_funneled_main_thread();
     validate(system,rhs,options);
     const auto& domain = system.domain();
@@ -67,12 +70,13 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
     bool stop=false, rejected=false, verify_exact=false, initially_exact=false;
     int breakdown=0;
 
-    // All mutable control state is shared and written by master only, except
-    // for the named reductions. Every branch is published by a barrier.
+    setup_timer.stop();
     #pragma omp parallel
     {
         #pragma omp master
         { if (threads_used) *threads_used = omp_get_num_threads(); }
+        profiling::Timer init_timer(profiling::Init);
+        profiling::record_threads(omp_get_num_threads());
         #pragma omp for schedule(static) reduction(+:initial_squared,local_rho) reduction(|:initial_nonzero)
         for (int j=1; j<=block.ny; ++j) {
             const auto row=static_cast<std::size_t>(j)*stride;
@@ -102,9 +106,11 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
             }
         }
         #pragma omp barrier
+        init_timer.stop();
         while (!stop) {
-            // Master halo exchange + static row kernel and local p^T A p.
+            profiling::Timer apply_timer(profiling::Apply);
             apply_operator_and_dot_hybrid_for(system,p,q,curvature);
+            apply_timer.stop();
             #pragma omp master
             {
                 double global=0.0;
@@ -121,6 +127,7 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
             #pragma omp barrier
             if (stop) break;
             auto& trial=control?candidate:result.solution;
+            profiling::Timer update_timer(profiling::Update);
             #pragma omp for schedule(static) reduction(+:update_squared,next_rho,functional,scale)
             for (int j=1;j<=block.ny;++j) {
                 const auto row=static_cast<std::size_t>(j)*stride;
@@ -135,6 +142,7 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
                     if(control) detail::accumulate_recursive(rhs[k],r[k],trial[k],functional,scale);
                 }
             }
+            update_timer.stop();
             #pragma omp master
             {
                 const double local[4]={update_squared,next_rho,functional,scale};
@@ -175,6 +183,9 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
             #pragma omp barrier
             if(stop) break;
             if(rejected) {
+
+profiling::Timer restart_timer(profiling::Restart);
+
                 apply_operator_hybrid_for(system,result.solution,q);
                 #pragma omp for schedule(static) reduction(+:local_rho,functional,scale)
                 for(int j=1;j<=block.ny;++j) {
@@ -202,6 +213,7 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
                 #pragma omp barrier
                 continue;
             }
+            profiling::Timer dir_timer(profiling::Direction);
             #pragma omp for schedule(static)
             for(int j=1;j<=block.ny;++j) {
                 const auto row=static_cast<std::size_t>(j)*stride;
@@ -211,9 +223,10 @@ PCGResult solve_pcg_hybrid(const MpiPoissonSystem& system,
                 }
             }
         }
-        // On normal exit, collectively recompute the true residual. A zero
-        // recursive rho must be confirmed componentwise, even at the cap.
         if (!breakdown && !initially_exact) {
+
+profiling::Timer residual_timer(profiling::Residual);
+
             apply_operator_hybrid_for(system,result.solution,q);
             #pragma omp for schedule(static) reduction(+:true_squared) reduction(|:true_nonzero)
             for(int j=1;j<=block.ny;++j) {

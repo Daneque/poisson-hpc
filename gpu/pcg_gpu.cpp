@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "pcg_profile.hpp"
 
 namespace poisson {
 namespace {
@@ -29,6 +30,23 @@ template<class T> struct Device {
     ~Device() { if (ptr) cudaFree(ptr); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+};
+struct Events {
+    poisson_gpu::KernelTiming timing{};
+    explicit Events(bool enabled) {
+        if(!enabled)return;
+        try {
+            CUDA(cudaEventCreate(&timing.start));
+            CUDA(cudaEventCreate(&timing.after_main));
+            CUDA(cudaEventCreate(&timing.after_reduce));
+        } catch(...) { release(); throw; }
+    }
+    void release() noexcept {
+        if(timing.start) cudaEventDestroy(timing.start);
+        if(timing.after_main) cudaEventDestroy(timing.after_main);
+        if(timing.after_reduce) cudaEventDestroy(timing.after_reduce);
+    }
+    ~Events(){release();}
 };
 struct Pinned {
     double* ptr = nullptr;
@@ -97,7 +115,6 @@ public:
                 else CUDA(cudaMemcpy(v+to[i],recv.ptr+offset[i],n[i]*sizeof(double),cudaMemcpyHostToDevice));
             }
         }
-        // Exterior halos are initialized to zero and never updated.
     }
 };
 void check_norm(double x) {
@@ -115,6 +132,7 @@ PCGResult solve_pcg_gpu(const MpiPoissonSystem& system, const std::vector<double
     const auto count=d.vector_size(), bytes=count*sizeof(double);
     const auto unknowns=static_cast<std::size_t>(d.partition().m-1)*(d.partition().n-1);
     GpuTimes times;
+    const bool detailed=profiling::enabled();
     const double init_start=MPI_Wtime();
     bool invalid=capacity<=0 || rhs.size()!=count || !std::isfinite(opts.update_tolerance)
         || opts.update_tolerance<=0 || !opts.max_iterations
@@ -133,30 +151,47 @@ PCGResult solve_pcg_gpu(const MpiPoissonSystem& system, const std::vector<double
     {
     Device<double> b(count), diag(count), inv(count), x(count), trial(count), r(count), z(count), p(count), q(count);
     Device<Sums> first(capacity), second(capacity);
-    poisson_gpu::Workspace work{first.ptr,second.ptr};
+    Events events(detailed);
+    poisson_gpu::Workspace work{first.ptr,second.ptr,detailed?&events.timing:nullptr};
     Halo halo(d);
     for(double* v:{x.ptr,trial.ptr,r.ptr,z.ptr,p.ptr,q.ptr}) CUDA(cudaMemset(v,0,bytes));
+    { Timer timer{times.initial_h2d};
     CUDA(cudaMemcpy(b.ptr,rhs.data(),bytes,cudaMemcpyHostToDevice));
     CUDA(cudaMemcpy(diag.ptr,system.diagonal().data(),bytes,cudaMemcpyHostToDevice));
     CUDA(cudaMemcpy(inv.ptr,system.inverse_diagonal().data(),bytes,cudaMemcpyHostToDevice));
+    }
+    if(detailed) {
+        std::size_t free_bytes=0,total_bytes=0;
+        CUDA(cudaMemGetInfo(&free_bytes,&total_bytes));
+        times.allocated_bytes=9.0*bytes+2.0*capacity*sizeof(Sums);
+        times.used_bytes=static_cast<double>(total_bytes-free_bytes);
+        times.total_bytes=static_cast<double>(total_bytes);
+        std::cout << "GPU memory rank " << d.rank() << " arrays_bytes=" << times.allocated_bytes
+                  << " device_used_bytes=" << times.used_bytes << " total_bytes=" << times.total_bytes << std::endl;
+    }
     times.init += MPI_Wtime()-init_start;
     auto apply=[&](double* v) {
         halo.exchange(v,times);
         Sums local{};
+        events.timing.main_seconds=&times.apply_kernel;
         { Timer timer{times.apply}; CUDA(poisson_gpu::apply_dot(nx,ny,system.inv_hx2(),system.inv_hy2(),diag.ptr,v,q.ptr,work,&local)); }
         return local;
     };
     auto recover=[&]() {
         Sums local{};
+        events.timing.main_seconds=&times.recover_kernel;
         { Timer timer{times.recover}; CUDA(poisson_gpu::recover(nx,ny,x.ptr,b.ptr,inv.ptr,q.ptr,r.ptr,z.ptr,p.ptr,work,&local)); }
         return reduce(d,local,4,times);
     };
     auto residual=[&]() {
         Sums local{};
+        events.timing.main_seconds=&times.residual_kernel;
         { Timer timer{times.residual}; CUDA(poisson_gpu::residual(nx,ny,b.ptr,q.ptr,work,&local)); }
         return reduce(d,local,2,times);
     };
+    const double recover_start=MPI_Wtime();
     auto state=recover();
+    times.initial_recover=MPI_Wtime()-recover_start;
     check_norm(state.v[1]);
     result.initial_residual_norm=std::sqrt(state.v[1]);
     double rho=state.v[0];
@@ -175,6 +210,7 @@ PCGResult solve_pcg_gpu(const MpiPoissonSystem& system, const std::vector<double
             positive(alpha);
             if(opts.test_reverse_step_at==iter+1) alpha=-alpha;
             Sums local{};
+            events.timing.main_seconds=&times.update_kernel;
             { Timer timer{times.update}; CUDA(poisson_gpu::update(nx,ny,alpha,x.ptr,b.ptr,inv.ptr,p.ptr,q.ptr,r.ptr,z.ptr,trial.ptr,work,&local)); }
             const auto next=reduce(d,local,opts.functional_control?4:2,times);
             check_norm(next.v[0]);
@@ -185,6 +221,7 @@ PCGResult solve_pcg_gpu(const MpiPoissonSystem& system, const std::vector<double
                 if(detail::significant_growth(previous,current,growth)) {
                     ++result.functional_checks; ++result.functional_rejections;
                     if(result.iterations>=result.iteration_limit) break;
+                    Timer restart_timer{times.restart_inclusive};
                     apply(x.ptr);
                     state=recover(); rho=state.v[0]; previous={state.v[2],state.v[3]};
                     check_norm(rho);
@@ -206,9 +243,16 @@ PCGResult solve_pcg_gpu(const MpiPoissonSystem& system, const std::vector<double
             if(result.iterations>=result.iteration_limit) break;
             double beta=next.v[1]/rho;
             check_norm(beta);
-            { Timer timer{times.direction}; CUDA(poisson_gpu::direction(nx,ny,beta,z.ptr,p.ptr)); CUDA(cudaDeviceSynchronize()); }
+            { Timer timer{times.direction};
+                if(detailed) CUDA(cudaEventRecord(events.timing.start));
+                CUDA(poisson_gpu::direction(nx,ny,beta,z.ptr,p.ptr));
+                if(detailed) CUDA(cudaEventRecord(events.timing.after_main));
+                CUDA(cudaDeviceSynchronize());
+                if(detailed) { float ms=0; CUDA(cudaEventElapsedTime(&ms,events.timing.start,events.timing.after_main)); times.direction_kernel+=0.001*ms; }
+            }
             rho=next.v[1];
         }
+        Timer final_timer{times.final_check};
         apply(x.ptr);
         auto final=residual();
         check_norm(final.v[0]);
@@ -221,9 +265,13 @@ PCGResult solve_pcg_gpu(const MpiPoissonSystem& system, const std::vector<double
     }
     finish_start=MPI_Wtime();
     result.solution.resize(count);
-    CUDA(cudaMemcpy(result.solution.data(),x.ptr,bytes,cudaMemcpyDeviceToHost));
-    // Freeing the device buffers is part of solver completion.
+    { Timer timer{times.solution_d2h}; CUDA(cudaMemcpy(result.solution.data(),x.ptr,bytes,cudaMemcpyDeviceToHost)); }
+    times.reduction_kernel=events.timing.reduction_seconds;
+    times.scalar_d2h=events.timing.scalar_copy_seconds;
+    const double cleanup_start=MPI_Wtime();
+    times.cleanup=cleanup_start;
     }
+    times.cleanup=MPI_Wtime()-times.cleanup;
     times.finish += MPI_Wtime()-finish_start;
     if(output) *output=times;
     return result;

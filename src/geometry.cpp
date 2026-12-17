@@ -21,7 +21,6 @@ struct HalfPlane {
     double c;
 };
 
-// A point is inside if a*x + b*y - c <= 0.
 constexpr std::array<HalfPlane, 5> borders{{
     { 1.0,  1.0, 2.0},
     { 1.0, -1.0, 2.0},
@@ -30,9 +29,6 @@ constexpr std::array<HalfPlane, 5> borders{{
     { 0.0,  1.0, 1.0}
 }};
 
-// Initially: 4 rectangle vertices.
-// Each clipping half-plane can add at most 2 stored vertices.
-// The bound also accounts for duplicate boundary vertices.
 constexpr std::size_t kMaxVertices = 4 + 2 * borders.size();
 
 using Polygon = std::array<Point, kMaxVertices>;
@@ -74,7 +70,6 @@ double Variant7Geometry::intersection_area(
         (cell.x_max - cell.x_min) *
         (cell.y_max - cell.y_min);
 
-    // Initial polygon: four rectangle vertices.
     Polygon polygon{{
         {cell.x_min, cell.y_min},
         {cell.x_max, cell.y_min},
@@ -161,7 +156,6 @@ double Variant7Geometry::intersection_area(
         twice_area += a.x * b.y - b.x * a.y;
     }
 
-    // Protect against small floating-point errors.
     return std::clamp(
         0.5 * std::abs(twice_area),
         0.0,

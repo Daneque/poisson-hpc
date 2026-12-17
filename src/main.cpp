@@ -1,3 +1,4 @@
+#include "pcg_profile.hpp"
 #include "geometry.hpp"
 #include "grid.hpp"
 #include "operator.hpp"
@@ -137,9 +138,9 @@ void write_solution_csv(const std::string& path,
     }
 }
 
-} // namespace
+}
 
-int main(int argc, char* argv[]) {
+static int run_program(int argc, char* argv[]) {
     try {
         const CLIOptions cli = parse_cli(argc, argv);
         const int m = cli.m;
@@ -178,6 +179,9 @@ int main(int argc, char* argv[]) {
             };
         }
 #endif
+        poisson::profiling::Profile profile;
+        const bool prof=poisson::profiling::enabled();
+        poisson::profiling::Attach attach(prof?&profile:nullptr);
         const auto solve_start = Clock::now();
 #ifdef _OPENMP
         const poisson::PCGResult result = poisson::solve_pcg_omp(system, options);
@@ -192,10 +196,12 @@ int main(int argc, char* argv[]) {
         }();
 #endif
         const auto solve_end = Clock::now();
+        if(prof){poisson::profiling::print(profile.seconds.data());std::cout<<"Profile actual threads: "<<profile.threads<<'\n';}
 #ifndef _OPENMP
         if (diagnostics) diagnostics->write_csv(cli.functional_trace);
 #endif
 
+        const auto diagnostics_start=Clock::now();
         std::vector<double> v(system.vector_size(), 0.0);
         double min_v = std::numeric_limits<double>::infinity();
         double max_v = -std::numeric_limits<double>::infinity();
@@ -238,6 +244,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        if(prof)std::cout<<"Profile diagnostics (s): "<<std::setprecision(12)<<std::chrono::duration<double>(Clock::now()-diagnostics_start).count()<<'\n';
         const double assembly_seconds =
             std::chrono::duration<double>(assembly_end - assembly_start).count();
         const double solve_seconds =
@@ -301,4 +308,13 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: " << error.what() << '\n';
         return 1;
     }
+}
+
+int main(int argc, char* argv[]) {
+    const auto start=poisson::profiling::Clock::now();
+    const int code=run_program(argc,argv);
+    const auto end=poisson::profiling::Clock::now();
+    std::cout<<"Profile rank 0 program_seconds="<<std::fixed<<std::setprecision(12)
+        <<std::chrono::duration<double>(end-start).count()<<" mpi_init_seconds=0 mpi_finalize_seconds=0\n";
+    return code;
 }
